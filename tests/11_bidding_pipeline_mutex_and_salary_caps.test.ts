@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { Client } from 'pg';
-import { redis } from '../apps/backend/src/redis/client';
+import { redis, rawRedis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
 import { acquireLock, releaseLock } from '../apps/backend/src/redis/lock';
 import {
@@ -161,22 +161,45 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
     });
 
     it('should acquire lock with UUID token and reject concurrent acquisition', async () => {
-      const token1 = await acquireLock(lockKey, 5000);
-      expect(token1).toBeDefined();
-      expect(typeof token1).toBe('string');
+      const isConnected = await redis.waitUntilReady();
+      expect(isConnected).toBe(true);
+      expect(redis.isHealthy).toBe(true);
 
-      // Concurrent attempt should be rejected (return null)
-      const token2 = await acquireLock(lockKey, 5000);
-      expect(token2).toBeNull();
+      const [t1, t2] = await Promise.all([
+        acquireLock(lockKey, 5000),
+        acquireLock(lockKey, 5000),
+      ]);
+      const acquired = [t1, t2].filter((t): t is string => t !== null);
+      expect(acquired.length).toBe(1);
+
+      const token1 = acquired[0];
 
       // Release with token1
-      const released = await releaseLock(lockKey, token1!);
+      const released = await releaseLock(lockKey, token1);
       expect(released).toBe(true);
+
+      // Deleted key must return null (not stale memory)
+      expect(await redis.get(lockKey)).toBeNull();
 
       // Now lock can be acquired again
       const token3 = await acquireLock(lockKey, 5000);
       expect(token3).toBeDefined();
       await releaseLock(lockKey, token3!);
+    });
+
+    it('should execute pipeline atomically via MULTI/EXEC against Redis', async () => {
+      const k1 = 'test:pipe:k1';
+      const k2 = 'test:pipe:k2';
+      const pipe = redis.pipeline();
+      pipe.set(k1, '100', 'EX', 30);
+      pipe.set(k2, '200', 'EX', 30);
+      const results = await pipe.exec();
+      expect(results).toHaveLength(2);
+      expect(results?.[0]?.[0]).toBeNull();
+      expect(results?.[0]?.[1]).toBe('OK');
+      expect(await redis.get(k1)).toBe('100');
+      expect(await redis.get(k2)).toBe('200');
+      await redis.del(k1, k2);
     });
 
     it('should fail to release lock if wrong token is provided (Lua safety guard)', async () => {
@@ -193,6 +216,23 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
 
       // Clean up with genuine token
       await releaseLock(lockKey, token!);
+    });
+
+    it('should fall back to in-memory store in degraded mode if Redis command throws', async () => {
+      const spy = vi.spyOn(rawRedis, 'set').mockRejectedValueOnce(new Error('Simulated Upstash drop'));
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const fallbackKey = 'test:lock:degraded-mode';
+      const token = await acquireLock(fallbackKey, 5000);
+      expect(token).toBeTruthy();
+      expect(redis.isHealthy).toBe(false);
+
+      await releaseLock(fallbackKey, token!);
+      spy.mockRestore();
+      warnSpy.mockRestore();
+
+      // Re-restore healthy state for subsequent tests
+      rawRedis.emit('ready');
     });
   });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Client } from 'pg';
 import { createRoom, addMemberToRoom, claimFranchise, getMembersForRoom, getRoomById } from '../apps/backend/src/db/queries/rooms';
 import { TeardownService } from '../apps/backend/src/services/teardownService';
+import { acquireLock, releaseLock } from '../apps/backend/src/redis/lock';
 import { redis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
 
@@ -143,5 +144,26 @@ describe('Player Exit & Teardown Protocol Integration Tests', () => {
 
     const afterPresence = await redis.hget(REDIS_KEYS.presence(room.invite_code), user2Id);
     expect(afterPresence).toBeNull();
+  }, 20000);
+
+  it('should NOT delete an active bid lock held by another bidder when a participant exits', async () => {
+    const room = await createRoom(user1Id);
+    await addMemberToRoom(room.id, user2Id);
+    await client.query(`UPDATE rooms SET status = 'active' WHERE id = $1`, [room.id]);
+
+    const lockKey = REDIS_KEYS.bidLock(room.id);
+    const tokenA = await acquireLock(lockKey, 5000);
+    expect(tokenA).not.toBeNull();
+
+    // Non-host bidder B tears down during active auction
+    await TeardownService.teardownManager(room.id, user2Id, mockIo, { username: 'TeardownU2' });
+
+    // Bidder A's lock must still be intact; Bidder C cannot acquire it
+    expect(await redis.get(lockKey)).toBe(tokenA);
+    const tokenC = await acquireLock(lockKey, 5000);
+    expect(tokenC).toBeNull();
+
+    // Only Bidder A's token can release it
+    expect(await releaseLock(lockKey, tokenA!)).toBe(true);
   }, 20000);
 });

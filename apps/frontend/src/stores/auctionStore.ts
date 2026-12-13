@@ -27,6 +27,9 @@ import type {
   BidUpdatePayload,
   PlayerSoldPayload,
   StateSyncPayload,
+  BidRejectedPayload,
+  WaitingHostPayload,
+  AuctionTerminatedPayload,
 } from '@ipl-auction/shared';
 
 export interface BidHistoryEntry {
@@ -71,8 +74,12 @@ interface AuctionState {
   isHost: boolean;
   myFranchise: FranchiseName | null;
 
-  // ─── Live UI Feed State ─────────────────────────────────────────────────────
+  // ─── Live UI Feed & Lifecycle State ─────────────────────────────────────────
   bidHistory: BidHistoryEntry[];
+  lastBidError: { reason: BidRejectedPayload['reason']; message: string; timestamp: number } | null;
+  recoveryMessage: string | null;
+  recoveryDeadlineMs: number | null;
+  terminationMessage: string | null;
   squadSummaries: Record<FranchiseName, SquadSummaryState>;
   squadPlayers: Record<FranchiseName, SquadPlayerState[]>;
 
@@ -90,6 +97,10 @@ interface AuctionState {
   setTimerTick: (secondsLeft: number) => void;
   setAuctionPaused: (secondsLeft: number) => void;
   setAuctionResumed: (secondsLeft: number) => void;
+  setBidRejected: (payload: BidRejectedPayload) => void;
+  clearBidError: () => void;
+  setWaitingHost: (payload: WaitingHostPayload) => void;
+  markAuctionTerminated: (payload: AuctionTerminatedPayload) => void;
   markPlayerSold: (payload: PlayerSoldPayload) => void;
   markPlayerUnsold: (player: Player) => void;
   markAuctionComplete: () => void;
@@ -155,6 +166,14 @@ const initialState = {
   isHost: false,
   myFranchise: null as FranchiseName | null,
   bidHistory: [],
+  lastBidError: null as {
+    reason: BidRejectedPayload['reason'];
+    message: string;
+    timestamp: number;
+  } | null,
+  recoveryMessage: null as string | null,
+  recoveryDeadlineMs: null as number | null,
+  terminationMessage: null as string | null,
   squadSummaries: initialSquadSummaries(),
   squadPlayers: initialSquadPlayers(),
 };
@@ -308,9 +327,43 @@ export const useAuctionStore = create<AuctionState>((set, get) => ({
 
   // ─── setAuctionResumed ───────────────────────────────────────────────────────
   setAuctionResumed: (secondsLeft: number) =>
-    set({
-      auctionState: 'bidding',
+    set((state) => ({
+      auctionState: state.currentBidLakhs > 0 ? 'bidding' : 'player_up',
       secondsLeft,
+      recoveryMessage: null,
+      recoveryDeadlineMs: null,
+    })),
+
+  // ─── setBidRejected ──────────────────────────────────────────────────────────
+  setBidRejected: (payload) =>
+    set({
+      lastBidError: {
+        reason: payload.reason,
+        message: payload.humanMessage || `Bid rejected: ${payload.reason}`,
+        timestamp: Date.now(),
+      },
+    }),
+
+  clearBidError: () => set({ lastBidError: null }),
+
+  // ─── setWaitingHost ──────────────────────────────────────────────────────────
+  setWaitingHost: (payload) =>
+    set({
+      auctionState: 'waiting_host',
+      secondsLeft: payload.frozenTimerSeconds,
+      recoveryMessage: payload.message,
+      recoveryDeadlineMs: payload.recoveryDeadlineMs,
+    }),
+
+  // ─── markAuctionTerminated ───────────────────────────────────────────────────
+  markAuctionTerminated: (payload) =>
+    set({
+      auctionState: 'terminated',
+      secondsLeft: 0,
+      recoveryMessage: null,
+      recoveryDeadlineMs: null,
+      terminationMessage:
+        payload.message || 'Host recovery window expired. Auction terminated.',
     }),
 
   // ─── syncState ───────────────────────────────────────────────────────────────

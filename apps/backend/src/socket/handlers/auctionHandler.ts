@@ -268,6 +268,18 @@ export function registerAuctionHandlers(
         socket.data.roomCode = roomCode;
         socket.data.roomId = roomId;
 
+        // Mark user back online in Redis presence hash so disconnectHandler's
+        // 60s delayed teardown does not fire for a reconnected socket.
+        try {
+          await redis.hset(REDIS_KEYS.presence(roomCode), userId, '1');
+          await redis.expire(REDIS_KEYS.presence(roomCode), 7_200);
+        } catch (redisErr) {
+          console.warn(
+            `[AuctionHandler] Failed to restore presence for ${username}:`,
+            (redisErr as Error).message
+          );
+        }
+
         // If room is waiting for host and reconnecting user is host, resume auction!
         if (room.status === 'waiting_host' && room.host_user_id === userId) {
           await HostDeadManService.handleHostReconnect(roomId, userId, io);

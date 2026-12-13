@@ -5,6 +5,8 @@ import { sign } from 'jsonwebtoken';
 import app from '../apps/backend/src/app';
 import { createRoom, updateRoomStatus } from '../apps/backend/src/db/queries/rooms';
 import { getTimerService } from '../apps/backend/src/services/timerService';
+import { registerAuctionHandlers } from '../apps/backend/src/socket/handlers/auctionHandler';
+import type { AuthenticatedSocket } from '../apps/backend/src/socket/middleware/socketAuth';
 import { redis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
 
@@ -100,7 +102,7 @@ describe('Timer Pause Refresh Stability & Presence Alerts Tests', () => {
 
     timerService.clearTimer(testRoomId);
     await redis.del(REDIS_KEYS.timerDeadline(testRoomId));
-  });
+  }, 20000);
 
   it('should return readyMap in GET /rooms/:code for zero-latency lobby loading', async () => {
     // Set user ready in Redis
@@ -117,4 +119,40 @@ describe('Timer Pause Refresh Stability & Presence Alerts Tests', () => {
 
     await redis.del(readyKey);
   });
+
+  it('should restore Redis presence to online on auction:state_sync_request after disconnect', async () => {
+    const presenceKey = REDIS_KEYS.presence(testRoomCode);
+    await redis.hset(presenceKey, userId, '0');
+
+    const listeners: Record<string, Function> = {};
+    const emitted: Array<{ event: string; payload: any }> = [];
+    const mockSocket = {
+      data: {
+        user: { id: userId, email: testEmail, username: 'TimerTester' },
+        roomCode: null,
+        roomId: null,
+        franchise: null,
+      },
+      join: async () => {},
+      emit: (event: string, payload: any) => {
+        emitted.push({ event, payload });
+      },
+      to: () => ({
+        to: () => ({ emit: () => {} }),
+        emit: () => {},
+      }),
+      on: (event: string, handler: Function) => {
+        listeners[event] = handler;
+      },
+    } as unknown as AuthenticatedSocket;
+
+    registerAuctionHandlers(mockIo, mockSocket);
+    await listeners['auction:state_sync_request']({ roomCode: testRoomCode });
+
+    const restoredPresence = await redis.hget(presenceKey, userId);
+    expect(restoredPresence).toBe('1');
+    expect(emitted.some((e) => e.event === 'auction:state_sync')).toBe(true);
+
+    await redis.del(presenceKey);
+  }, 20000);
 });

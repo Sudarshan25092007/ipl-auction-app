@@ -99,4 +99,39 @@ describe('Frontend Zustand Auction Store & State Sync Unit Tests', () => {
     });
     expect(state.squadSummaries['Royal Challengers Bengaluru'].walletRemainingLakhs).toBe(11800);
   });
+
+  it('should handle bid_rejected, waiting_host, resumed, and terminated transitions', () => {
+    useAuctionStore.getState().setBidRejected({
+      reason: 'WALLET_EXHAUSTED',
+      humanMessage: 'Insufficient funds. Your wallet cannot cover this bid.',
+    });
+    expect(useAuctionStore.getState().lastBidError?.reason).toBe('WALLET_EXHAUSTED');
+    expect(useAuctionStore.getState().lastBidError?.message).toContain('Insufficient funds');
+
+    useAuctionStore.getState().setWaitingHost({
+      roomId: 'room-1',
+      roomCode: 'ABC123',
+      remainingRecoverySeconds: 60,
+      recoveryDeadlineMs: Date.now() + 60000,
+      frozenTimerSeconds: 12,
+      message: 'Host disconnected.',
+    });
+    expect(useAuctionStore.getState().auctionState).toBe('waiting_host');
+    expect(useAuctionStore.getState().secondsLeft).toBe(12);
+    expect(useAuctionStore.getState().recoveryMessage).toBe('Host disconnected.');
+
+    useAuctionStore.getState().setAuctionResumed(12);
+    expect(useAuctionStore.getState().auctionState).toBe('player_up');
+    expect(useAuctionStore.getState().recoveryMessage).toBeNull();
+
+    useAuctionStore.getState().markAuctionTerminated({
+      roomId: 'room-1',
+      roomCode: 'ABC123',
+      reason: 'host_timeout',
+      message: 'Auction terminated.',
+    });
+    expect(useAuctionStore.getState().auctionState).toBe('terminated');
+    expect(useAuctionStore.getState().secondsLeft).toBe(0);
+    expect(useAuctionStore.getState().terminationMessage).toBe('Auction terminated.');
+  });
 });

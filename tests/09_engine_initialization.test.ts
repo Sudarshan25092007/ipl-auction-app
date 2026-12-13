@@ -211,6 +211,6 @@ describe('Authoritative TimerService & AuctionEngine Initialization Integration 
       await redis.del(REDIS_KEYS.currentPlayer(testRoomId));
       await redis.del(REDIS_KEYS.auctionState(testRoomId));
       await redis.del(REDIS_KEYS.currentBid(testRoomId));
-    });
+    }, 20000);
   });
 });

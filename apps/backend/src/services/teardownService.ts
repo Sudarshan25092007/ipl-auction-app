@@ -122,12 +122,9 @@ export class TeardownService {
         if (wasHost) {
           // Trigger Host Dead Man's Switch
           await HostDeadManService.handleHostDisconnect(roomId, userId, io);
-        } else {
-          // Normal participant exit in active auction — release any locks held
-          try {
-            await redis.del(REDIS_KEYS.bidLock(roomId));
-          } catch {}
         }
+        // Do NOT delete bidLock without a matching lock token; 5s TTL + finally block
+        // in auctionHandler guarantees bounded release without breaking mutual exclusion.
       }
 
       // 7. Broadcast user_left event to all connected clients

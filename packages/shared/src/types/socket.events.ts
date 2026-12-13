@@ -67,19 +67,26 @@ export type SocketEventName =
   (typeof SOCKET_EVENTS)[keyof typeof SOCKET_EVENTS];
 
 export interface WaitingHostPayload {
+  roomId: string;
   roomCode: string;
-  deadlineSeconds: number;
+  remainingRecoverySeconds: number;
+  recoveryDeadlineMs: number;
+  frozenTimerSeconds: number;
   message: string;
 }
 
 export interface AuctionResumedPayload {
+  roomId?: string;
+  roomCode?: string;
   secondsLeft: number;
   message?: string;
 }
 
 export interface AuctionTerminatedPayload {
+  roomId: string;
   roomCode: string;
   reason: string;
+  message: string;
 }
 
 export interface UserLeftPayload {

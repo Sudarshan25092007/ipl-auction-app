@@ -124,6 +124,10 @@ export default function AuctionPage({
     queuePosition,
     queueTotal,
     myFranchiseState,
+    lastBidError,
+    recoveryMessage,
+    terminationMessage,
+    clearBidError,
     setIsHost: setStoreIsHost,
     setMyFranchise: setStoreMyFranchise,
     setSquadPlayers,
@@ -194,6 +198,25 @@ export default function AuctionPage({
       setActiveTab(opponentFranchises[0]);
     }
   }, [opponentFranchises, activeTab]);
+
+  // 2a. Surface bid rejections & auto-redirect when host timeout terminates auction
+  useEffect(() => {
+    if (!lastBidError) return;
+    setErrorMessage(lastBidError.message);
+    const timer = setTimeout(() => {
+      setErrorMessage(null);
+      clearBidError();
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [lastBidError, clearBidError]);
+
+  useEffect(() => {
+    if (auctionState !== 'terminated' || !roomCode) return;
+    const redirectTimer = setTimeout(() => {
+      router.push(`/room/${roomCode}/results`);
+    }, 3000);
+    return () => clearTimeout(redirectTimer);
+  }, [auctionState, roomCode, router]);
 
   // 2. Listen for real-time room events (error handling & participant syncing)
   useEffect(() => {
@@ -457,12 +480,37 @@ export default function AuctionPage({
                   Auction Paused · Host Disconnected
                 </h3>
                 <p className="text-xs text-slate-300">
-                  The authoritative auction timer is frozen. Waiting for the room host to reconnect within the 60-second recovery window.
+                  {recoveryMessage ||
+                    'The authoritative auction timer is frozen. Waiting for the room host to reconnect within the 60-second recovery window.'}
                 </p>
               </div>
               <div className="p-3 px-6 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-300 font-mono font-black text-sm">
                 RECOVERY WINDOW ACTIVE
               </div>
+            </div>
+          )}
+
+          {/* Terminated Overlay (Host Dead Man Timeout) */}
+          {auctionState === 'terminated' && (
+            <div className="absolute inset-0 z-40 rounded-3xl bg-slate-950/95 border border-rose-500/40 backdrop-blur-lg flex flex-col items-center justify-center p-8 text-center space-y-4 animate-[fadeIn_0.3s_ease-out]">
+              <div className="w-16 h-16 rounded-full bg-rose-500/10 border border-rose-500/30 flex items-center justify-center text-3xl">
+                🛑
+              </div>
+              <div className="space-y-1 max-w-md">
+                <h3 className="text-xl font-black text-rose-400 uppercase tracking-wide">
+                  Auction Terminated
+                </h3>
+                <p className="text-xs text-slate-300">
+                  {terminationMessage ||
+                    'Host failed to reconnect within 60 seconds. Redirecting to final squad results...'}
+                </p>
+              </div>
+              <button
+                onClick={() => router.push(`/room/${roomCode}/results`)}
+                className="px-6 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-slate-950 font-black text-xs uppercase tracking-wider cursor-pointer transition-colors"
+              >
+                View Results Now →
+              </button>
             </div>
           )}
 

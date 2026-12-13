@@ -28,10 +28,18 @@ export function BidButton({ onBid }: BidButtonProps) {
   const currentBidder = useAuctionStore((state) => state.currentBidder);
   const myFranchiseState = useAuctionStore((state) => state.myFranchiseState);
   const auctionState = useAuctionStore((state) => state.auctionState);
+  const lastBidError = useAuctionStore((state) => state.lastBidError);
 
   const { canBid, humanMessage, nextBidAmount } = useBidEligibility();
 
   const [isThrottled, setIsThrottled] = useState(false);
+
+  // Immediately unlock button if server rejects the bid
+  useEffect(() => {
+    if (lastBidError) {
+      setIsThrottled(false);
+    }
+  }, [lastBidError]);
 
   // Check if I am already the highest bidder
   const isHighestBidder =

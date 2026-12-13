@@ -28,6 +28,9 @@ import type {
   TimerTickPayload,
   PlayerSoldPayload,
   StateSyncPayload,
+  BidRejectedPayload,
+  WaitingHostPayload,
+  AuctionTerminatedPayload,
   Player,
 } from '@ipl-auction/shared';
 import { useAuctionStore } from '../stores/auctionStore';
@@ -43,6 +46,9 @@ export function useAuction(
     setTimerTick,
     setAuctionPaused,
     setAuctionResumed,
+    setBidRejected,
+    setWaitingHost,
+    markAuctionTerminated,
     markPlayerSold,
     markPlayerUnsold,
     markAuctionComplete,
@@ -94,6 +100,18 @@ export function useAuction(
       setTimerTick(payload.secondsLeft);
     };
 
+    const handleBidRejected = (payload: BidRejectedPayload) => {
+      setBidRejected(payload);
+    };
+
+    const handleWaitingHost = (payload: WaitingHostPayload) => {
+      setWaitingHost(payload);
+    };
+
+    const handleAuctionTerminated = (payload: AuctionTerminatedPayload) => {
+      markAuctionTerminated(payload);
+    };
+
     const handleAuctionComplete = () => {
       markAuctionComplete();
     };
@@ -105,12 +123,16 @@ export function useAuction(
     socket.on(SOCKET_EVENTS.PLAYER_UNSOLD, handlePlayerUnsold);
     socket.on(SOCKET_EVENTS.STATE_SYNC, handleStateSync);
     socket.on(SOCKET_EVENTS.AUCTION_COMPLETE, handleAuctionComplete);
+    socket.on(SOCKET_EVENTS.BID_REJECTED, handleBidRejected);
+    socket.on(SOCKET_EVENTS.AUCTION_WAITING_HOST, handleWaitingHost);
+    socket.on(SOCKET_EVENTS.AUCTION_TERMINATED, handleAuctionTerminated);
     socket.on('auction:paused', handleAuctionPaused);
     socket.on('auction:resumed', handleAuctionResumed);
     socket.on('auction:extended', handleAuctionExtended);
 
-    // Re-request sync if socket disconnects and reconnects
+    // Re-join room channels & request sync if socket reconnects in-place
     const handleReconnect = () => {
+      socket.emit(SOCKET_EVENTS.JOIN_ROOM, { roomCode });
       socket.emit('auction:state_sync_request', { roomCode });
     };
     socket.on('connect', handleReconnect);
@@ -124,6 +146,9 @@ export function useAuction(
       socket.off(SOCKET_EVENTS.PLAYER_UNSOLD, handlePlayerUnsold);
       socket.off(SOCKET_EVENTS.STATE_SYNC, handleStateSync);
       socket.off(SOCKET_EVENTS.AUCTION_COMPLETE, handleAuctionComplete);
+      socket.off(SOCKET_EVENTS.BID_REJECTED, handleBidRejected);
+      socket.off(SOCKET_EVENTS.AUCTION_WAITING_HOST, handleWaitingHost);
+      socket.off(SOCKET_EVENTS.AUCTION_TERMINATED, handleAuctionTerminated);
       socket.off('auction:paused', handleAuctionPaused);
       socket.off('auction:resumed', handleAuctionResumed);
       socket.off('auction:extended', handleAuctionExtended);
@@ -139,6 +164,9 @@ export function useAuction(
     setTimerTick,
     setAuctionPaused,
     setAuctionResumed,
+    setBidRejected,
+    setWaitingHost,
+    markAuctionTerminated,
     markPlayerSold,
     markPlayerUnsold,
     markAuctionComplete,
