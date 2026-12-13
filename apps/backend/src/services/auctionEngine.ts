@@ -38,10 +38,11 @@
  *   then the player_up event triggers the normal auction view.
  */
 import type { Server } from 'socket.io';
-import { SOCKET_EVENTS, SOLD_PAUSE_MS } from '@ipl-auction/shared';
+import { SOCKET_EVENTS, SOLD_PAUSE_MS, BID_LOCK_TTL_MS } from '@ipl-auction/shared';
 import type { FranchiseName } from '@ipl-auction/shared';
 import { redis } from '../redis/client';
 import { REDIS_KEYS } from '../redis/keys';
+import { acquireLock, releaseLock } from '../redis/lock';
 import { getTimerService } from './timerService';
 import {
   initializeQueue,
@@ -171,15 +172,100 @@ export class AuctionEngine {
    * Called by TimerService when the countdown reaches 0.
    * Determines if the player was sold (has a winning bid) or unsold (no valid bids).
    */
-  async handleTimerExpiry(entry: QueueEntry): Promise<void> {
-    try {
-      const currentBidStr = await redis.get(REDIS_KEYS.currentBid(this.roomId));
-      const currentBidLakhs = parseInt(currentBidStr ?? '0', 10);
-      const currentBidder = await redis.get(
-        REDIS_KEYS.currentBidder(this.roomId)
+  /**
+   * Acquires the room bid lock with a brief retry loop so timer expiry waits
+   * out any in-flight bid instead of losing resolution or racing with a bid.
+   */
+  private async acquireBidLockWithRetry(
+    maxWaitMs = 3_000,
+    retryIntervalMs = 25
+  ): Promise<string | null> {
+    const deadline = Date.now() + maxWaitMs;
+    while (true) {
+      const token = await acquireLock(
+        REDIS_KEYS.bidLock(this.roomId),
+        BID_LOCK_TTL_MS
       );
+      if (token) return token;
+      if (Date.now() >= deadline) return null;
+      await sleep(retryIntervalMs);
+    }
+  }
 
-      if (currentBidLakhs >= entry.player.basePriceLakhs && currentBidder) {
+  /**
+   * Called by TimerService when the countdown hits 0 (or by host 'skip' action).
+   * Acquires the room bid mutex so resolution cannot race with a last-millisecond
+   * bid, transitions auctionState BEFORE releasing the lock, then broadcasts and advances.
+   */
+  async handleTimerExpiry(entry: QueueEntry): Promise<void> {
+    let lockToken: string | null = null;
+    let isSold = false;
+    let currentBidLakhs = 0;
+    let currentBidder: string | null = null;
+
+    try {
+      lockToken = await this.acquireBidLockWithRetry();
+      if (!lockToken) {
+        console.warn(
+          `[AuctionEngine] Could not acquire bid lock for timer expiry in room ${this.roomId}`
+        );
+        return;
+      }
+
+      const [auctionState, currentPlayerJson, timerDeadlineStr, currentBidStr, bidder] =
+        await Promise.all([
+          redis.get(REDIS_KEYS.auctionState(this.roomId)),
+          redis.get(REDIS_KEYS.currentPlayer(this.roomId)),
+          redis.get(REDIS_KEYS.timerDeadline(this.roomId)),
+          redis.get(REDIS_KEYS.currentBid(this.roomId)),
+          redis.get(REDIS_KEYS.currentBidder(this.roomId)),
+        ]);
+
+      // Ignore duplicate/stale expiry if player is already resolved or auction paused
+      if (auctionState !== 'player_up' && auctionState !== 'bidding') {
+        return;
+      }
+
+      // Ignore stale expiry for an earlier player
+      if (!currentPlayerJson) {
+        return;
+      }
+      const currentPlayer = JSON.parse(currentPlayerJson) as { id?: string };
+      if (currentPlayer.id !== entry.player.id) {
+        return;
+      }
+
+      // If a bid/extend/resume reset the deadline while we waited for the lock, abort expiry
+      if (timerDeadlineStr) {
+        const deadlineMs = parseInt(timerDeadlineStr, 10);
+        if (Number.isFinite(deadlineMs) && deadlineMs > Date.now()) {
+          return;
+        }
+      }
+
+      currentBidLakhs = parseInt(currentBidStr ?? '0', 10);
+      currentBidder = bidder;
+      isSold = currentBidLakhs >= entry.player.basePriceLakhs && Boolean(currentBidder);
+
+      // Lock the terminal player state BEFORE releasing the mutex so late bids fail closed
+      await redis.set(
+        REDIS_KEYS.auctionState(this.roomId),
+        isSold ? 'sold' : 'unsold'
+      );
+    } catch (err) {
+      console.error(
+        `[AuctionEngine] Timer expiry error for room ${this.roomId}:`,
+        err
+      );
+      return;
+    } finally {
+      if (lockToken) {
+        await releaseLock(REDIS_KEYS.bidLock(this.roomId), lockToken);
+      }
+    }
+
+    try {
+      if (isSold && currentBidder) {
         await this.processPlayerSold(
           entry,
           currentBidLakhs,
@@ -190,7 +276,7 @@ export class AuctionEngine {
       }
     } catch (err) {
       console.error(
-        `[AuctionEngine] Timer expiry error for room ${this.roomId}:`,
+        `[AuctionEngine] Resolution follow-up error for room ${this.roomId}:`,
         err
       );
     }

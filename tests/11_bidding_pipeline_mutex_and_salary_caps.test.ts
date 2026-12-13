@@ -15,6 +15,8 @@ import { validateBid } from '../apps/backend/src/services/bidValidator';
 import { initAllFranchiseStates } from '../apps/backend/src/services/franchiseStateService';
 import { createRoom } from '../apps/backend/src/db/queries/rooms';
 import { registerAuctionHandlers } from '../apps/backend/src/socket/handlers/auctionHandler';
+import { AuctionEngine } from '../apps/backend/src/services/auctionEngine';
+import { getTimerService } from '../apps/backend/src/services/timerService';
 import type { AuthenticatedSocket } from '../apps/backend/src/socket/middleware/socketAuth';
 
 describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
@@ -240,6 +242,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
   describe('Authoritative Bid Pipeline & Socket Handler Integration', () => {
     let client: Client;
     let testUserId: string;
+    let testCskUserId: string;
     let testRoomId: string;
     let testRoomCode: string;
 
@@ -283,7 +286,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
         };
       }
 
-      // Create test user
+      // Create test users
       const userRes = await client.query(`
         INSERT INTO users (id, email, username, password_hash, created_at)
         VALUES (gen_random_uuid(), 'bid_pipeline_test@example.com', 'bid_tester', '$2a$12$dummyhash', NOW())
@@ -292,20 +295,39 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       `);
       testUserId = userRes.rows[0].id;
 
+      const cskUserRes = await client.query(`
+        INSERT INTO users (id, email, username, password_hash, created_at)
+        VALUES (gen_random_uuid(), 'bid_pipeline_csk@example.com', 'bid_csk_tester', '$2a$12$dummyhash', NOW())
+        ON CONFLICT (email) DO UPDATE SET username = 'bid_csk_tester'
+        RETURNING id
+      `);
+      testCskUserId = cskUserRes.rows[0].id;
+
       // Create test room
       const room = await createRoom(testUserId);
       testRoomId = room.id;
       testRoomCode = room.invite_code;
 
-      // Set host franchise claim
+      // Set host franchise claim & add CSK member so player resolution finds CSK row
       await client.query(
         `UPDATE room_members SET franchise = 'Sunrisers Hyderabad' WHERE room_id = $1 AND user_id = $2`,
         [testRoomId, testUserId]
+      );
+      await client.query(
+        `INSERT INTO room_members (id, room_id, user_id, franchise, wallet_remaining_lakhs, joined_at)
+         VALUES (gen_random_uuid(), $1, $2, 'Chennai Super Kings', 12000, NOW())`,
+        [testRoomId, testCskUserId]
       );
     });
 
     afterAll(async () => {
       if (testRoomId) {
+        await client.query(
+          'DELETE FROM squad_players WHERE room_member_id IN (SELECT id FROM room_members WHERE room_id = $1)',
+          [testRoomId]
+        );
+        await client.query('DELETE FROM auction_queue WHERE room_id = $1', [testRoomId]);
+        await client.query('DELETE FROM bid_events WHERE room_id = $1', [testRoomId]);
         await client.query('DELETE FROM bids WHERE room_id = $1', [testRoomId]);
         await client.query('DELETE FROM room_members WHERE room_id = $1', [testRoomId]);
         await client.query('DELETE FROM rooms WHERE id = $1', [testRoomId]);
@@ -313,10 +335,18 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       if (testUserId) {
         await client.query('DELETE FROM users WHERE id = $1', [testUserId]);
       }
+      if (testCskUserId) {
+        await client.query('DELETE FROM users WHERE id = $1', [testCskUserId]);
+      }
       await client.end();
     });
 
     beforeEach(async () => {
+      // Clear any residual squad_players from prior resolution test before next case
+      await client.query(
+        'DELETE FROM squad_players WHERE room_member_id IN (SELECT id FROM room_members WHERE room_id = $1)',
+        [testRoomId]
+      );
       // Initialize Redis state for the room
       await initAllFranchiseStates(testRoomId);
       await redis.set(REDIS_KEYS.currentPlayer(testRoomId), JSON.stringify(testPlayer));
@@ -326,11 +356,14 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
     });
 
     afterEach(async () => {
+      const timerService = getTimerService({ to: () => ({ emit: () => {} }) } as any);
+      timerService.clearTimer(testRoomId);
       await redis.del(REDIS_KEYS.currentPlayer(testRoomId));
       await redis.del(REDIS_KEYS.currentBid(testRoomId));
       await redis.del(REDIS_KEYS.currentBidder(testRoomId));
       await redis.del(REDIS_KEYS.auctionState(testRoomId));
       await redis.del(REDIS_KEYS.bidLock(testRoomId));
+      await redis.del(REDIS_KEYS.timerDeadline(testRoomId));
     });
 
     it('should validate and accept a higher bid via validateBid service', async () => {
@@ -458,5 +491,191 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
         newBidder: 'Sunrisers Hyderabad',
       });
     });
+
+    it('should allow at most one winner in a concurrent double-bid race for the same amount', async () => {
+      const emittedEvents: Array<{ channel: string; event: string; payload: any }> = [];
+      const mockIo = {
+        to: (channel: string) => ({
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel, event, payload });
+          },
+        }),
+      } as any;
+
+      const buildBidder = (franchise: 'Sunrisers Hyderabad' | 'Mumbai Indians') => {
+        const listeners: Record<string, Function> = {};
+        const sock = {
+          data: {
+            user: { id: testUserId, username: franchise, email: 'bid_pipeline_test@example.com' },
+            roomCode: testRoomCode,
+            roomId: testRoomId,
+            franchise,
+          },
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel: `private:${franchise}`, event, payload });
+          },
+          on: vi.fn((event: string, handler: Function) => {
+            listeners[event] = handler;
+          }),
+        } as unknown as AuthenticatedSocket;
+        registerAuctionHandlers(mockIo, sock);
+        return listeners[SOCKET_EVENTS.BID_PLACED];
+      };
+
+      const placeBidA = buildBidder('Sunrisers Hyderabad');
+      const placeBidB = buildBidder('Mumbai Indians');
+
+      await Promise.all([
+        placeBidA({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 250 }),
+        placeBidB({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 250 }),
+      ]);
+
+      const bidUpdates = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.BID_UPDATE);
+      const bidRejects = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.BID_REJECTED);
+
+      expect(bidUpdates).toHaveLength(1);
+      expect(bidRejects).toHaveLength(1);
+      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('250');
+    }, 20000);
+
+    it('should reject late bid arriving after handleTimerExpiry resolves player without restarting timer', async () => {
+      const emittedEvents: Array<{ channel: string; event: string; payload: any }> = [];
+      const mockIo = {
+        to: (channel: string) => ({
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel, event, payload });
+          },
+        }),
+      } as any;
+
+      await client.query('DELETE FROM auction_queue WHERE room_id = $1', [testRoomId]);
+      await client.query(
+        `INSERT INTO auction_queue (id, room_id, player_id, position, phase, status)
+         VALUES (gen_random_uuid(), $1, $2, 1, 'marquee', 'active')`,
+        [testRoomId, testPlayer.id]
+      );
+      await redis.set(
+        REDIS_KEYS.auctionQueue(testRoomId),
+        JSON.stringify([{ player: testPlayer, phase: 'marquee', position: 1 }])
+      );
+
+      const engine = new AuctionEngine(mockIo, testRoomId);
+      vi.spyOn(engine as any, 'advanceToNextPlayer').mockImplementation(async () => {});
+
+      const listeners: Record<string, Function> = {};
+      const mockSocket = {
+        data: {
+          user: { id: testUserId, username: 'bid_tester', email: 'bid_pipeline_test@example.com' },
+          roomCode: testRoomCode,
+          roomId: testRoomId,
+          franchise: 'Sunrisers Hyderabad',
+        },
+        emit: (event: string, payload: any) => {
+          emittedEvents.push({ channel: 'private', event, payload });
+        },
+        on: vi.fn((event: string, handler: Function) => {
+          listeners[event] = handler;
+        }),
+      } as unknown as AuthenticatedSocket;
+      registerAuctionHandlers(mockIo, mockSocket);
+
+      await engine.handleTimerExpiry({
+        player: testPlayer,
+        phase: 'marquee',
+        position: 1,
+      });
+
+      // Clear deadline (simulating expired timer) before sending late bid during sold overlay window
+      await redis.del(REDIS_KEYS.timerDeadline(testRoomId));
+
+      await listeners[SOCKET_EVENTS.BID_PLACED]({
+        roomCode: testRoomCode,
+        playerId: testPlayer.id,
+        amountLakhs: 250,
+      });
+
+      const rejected = emittedEvents.find((e) => e.event === SOCKET_EVENTS.BID_REJECTED);
+      const lateUpdate = emittedEvents.find((e) => e.event === SOCKET_EVENTS.BID_UPDATE);
+
+      expect(rejected?.payload?.reason).toBe('AUCTION_NOT_ACTIVE');
+      expect(lateUpdate).toBeUndefined();
+      expect(await redis.get(REDIS_KEYS.auctionState(testRoomId))).toBe('sold');
+      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('200');
+      expect(await redis.get(REDIS_KEYS.timerDeadline(testRoomId))).toBeNull();
+    }, 20000);
+
+    it('should serialize concurrent handleTimerExpiry and BID_PLACED cleanly under bidLock', async () => {
+      const emittedEvents: Array<{ channel: string; event: string; payload: any }> = [];
+      const mockIo = {
+        to: (channel: string) => ({
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel, event, payload });
+          },
+        }),
+      } as any;
+
+      await client.query('DELETE FROM auction_queue WHERE room_id = $1', [testRoomId]);
+      await client.query(
+        `INSERT INTO auction_queue (id, room_id, player_id, position, phase, status)
+         VALUES (gen_random_uuid(), $1, $2, 1, 'marquee', 'active')`,
+        [testRoomId, testPlayer.id]
+      );
+      await redis.set(
+        REDIS_KEYS.auctionQueue(testRoomId),
+        JSON.stringify([{ player: testPlayer, phase: 'marquee', position: 1 }])
+      );
+
+      const engine = new AuctionEngine(mockIo, testRoomId);
+      vi.spyOn(engine as any, 'advanceToNextPlayer').mockImplementation(async () => {});
+
+      const listeners: Record<string, Function> = {};
+      const mockSocket = {
+        data: {
+          user: { id: testUserId, username: 'bid_tester', email: 'bid_pipeline_test@example.com' },
+          roomCode: testRoomCode,
+          roomId: testRoomId,
+          franchise: 'Sunrisers Hyderabad',
+        },
+        emit: (event: string, payload: any) => {
+          emittedEvents.push({ channel: 'private', event, payload });
+        },
+        on: vi.fn((event: string, handler: Function) => {
+          listeners[event] = handler;
+        }),
+      } as unknown as AuthenticatedSocket;
+      registerAuctionHandlers(mockIo, mockSocket);
+
+      await Promise.all([
+        engine.handleTimerExpiry({
+          player: testPlayer,
+          phase: 'marquee',
+          position: 1,
+        }),
+        listeners[SOCKET_EVENTS.BID_PLACED]({
+          roomCode: testRoomCode,
+          playerId: testPlayer.id,
+          amountLakhs: 250,
+        }),
+      ]);
+
+      const finalState = await redis.get(REDIS_KEYS.auctionState(testRoomId));
+      const finalBid = await redis.get(REDIS_KEYS.currentBid(testRoomId));
+      const soldEvents = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.PLAYER_SOLD);
+      const bidUpdates = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.BID_UPDATE);
+      const bidRejects = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.BID_REJECTED);
+
+      // Must NEVER have both PLAYER_SOLD and BID_UPDATE accepted for the same player
+      if (finalState === 'sold') {
+        expect(soldEvents).toHaveLength(1);
+        expect(bidUpdates).toHaveLength(0);
+        expect(bidRejects).toHaveLength(1);
+        expect(finalBid).toBe('200');
+      } else {
+        expect(finalState).toBe('bidding');
+        expect(bidUpdates).toHaveLength(1);
+        expect(soldEvents).toHaveLength(0);
+        expect(finalBid).toBe('250');
+      }
+    }, 20000);
   });
 });

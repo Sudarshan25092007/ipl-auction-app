@@ -156,6 +156,28 @@ export async function updateRoomStatus(
 }
 
 /**
+ * Atomically transitions a room's status only when the current status matches
+ * `expectedStatus` and `hostUserId` matches `host_user_id`.
+ * Returns the updated room row if this caller won the transition, or null otherwise.
+ */
+export async function transitionRoomStatusIfHost(
+  roomId: string,
+  hostUserId: string,
+  expectedStatus: RoomStatus,
+  nextStatus: RoomStatus
+): Promise<RoomRow | null> {
+  if (!roomId || !isUUID(roomId)) return null;
+  const result = await pool.query<RoomRow>(
+    `UPDATE rooms
+     SET status = $1, updated_at = NOW()
+     WHERE id = $2 AND host_user_id = $3 AND status = $4
+     RETURNING *`,
+    [nextStatus, roomId, hostUserId, expectedStatus]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
  * Add a user to a room as a member.
  * Idempotent: ON CONFLICT DO NOTHING means calling it twice doesn't error.
  * Returns the room_member row (existing or newly created).

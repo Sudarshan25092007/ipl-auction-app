@@ -160,8 +160,38 @@ export function registerAuctionHandlers(
         return;
       }
 
-      // ── Step 7: Re-read current bid UNDER the lock ────────────────────────
-      const freshBidStr = await redis.get(REDIS_KEYS.currentBid(roomId));
+      // ── Step 7: Re-read auction state, active player & bid UNDER the lock ──
+      const [freshState, freshPlayerJson, freshBidStr] = await Promise.all([
+        redis.get(REDIS_KEYS.auctionState(roomId)),
+        redis.get(REDIS_KEYS.currentPlayer(roomId)),
+        redis.get(REDIS_KEYS.currentBid(roomId)),
+      ]);
+
+      if (freshState !== 'player_up' && freshState !== 'bidding') {
+        socket.emit(SOCKET_EVENTS.BID_REJECTED, {
+          reason: 'AUCTION_NOT_ACTIVE',
+          humanMessage: 'Bidding has closed for this player.',
+        });
+        return; // Will release lock in finally block
+      }
+
+      if (!freshPlayerJson) {
+        socket.emit(SOCKET_EVENTS.BID_REJECTED, {
+          reason: 'AUCTION_NOT_ACTIVE',
+          humanMessage: 'No active player on the block.',
+        });
+        return;
+      }
+
+      const freshPlayer = JSON.parse(freshPlayerJson) as { id: string; name: string };
+      if (freshPlayer.id !== playerId) {
+        socket.emit(SOCKET_EVENTS.BID_REJECTED, {
+          reason: 'AUCTION_NOT_ACTIVE',
+          humanMessage: 'This player has already been resolved.',
+        });
+        return;
+      }
+
       const freshBidLakhs = parseInt(freshBidStr ?? '0', 10);
 
       if (amountLakhs <= freshBidLakhs) {
@@ -173,12 +203,24 @@ export function registerAuctionHandlers(
         return; // Will release lock in finally block
       }
 
-      // ── Step 8: Write new bid to Redis atomically ─────────────────────────
+      // ── Step 8: Write new bid to Redis atomically & reset timer under lock ─
       const pipeline = redis.pipeline();
       pipeline.set(REDIS_KEYS.currentBid(roomId), amountLakhs.toString());
       pipeline.set(REDIS_KEYS.currentBidder(roomId), franchise);
       pipeline.set(REDIS_KEYS.auctionState(roomId), 'bidding');
       await pipeline.exec();
+
+      // Reset timer BEFORE releasing lock so an expiring timer callback waiting
+      // on the mutex observes the updated timerDeadline and aborts safely.
+      const engine = getAuctionEngine(roomId, io);
+      const timerService = getTimerService(io);
+      await timerService.resetTimer(roomId, async () => {
+        const { getNextPlayer } = await import('../../services/queueManager');
+        const entry = await getNextPlayer(roomId);
+        if (entry) {
+          await engine.handleTimerExpiry(entry);
+        }
+      });
 
       // ── Step 9: Release lock (BEFORE broadcasting — minimize lock hold time) ─
       await releaseLock(REDIS_KEYS.bidLock(roomId), lockToken);
@@ -193,20 +235,8 @@ export function registerAuctionHandlers(
       });
 
       console.info(
-        `[Auction] Bid accepted: ${franchise} bids ₹${amountLakhs}L on ${currentPlayer.name}`
+        `[Auction] Bid accepted: ${franchise} bids ₹${amountLakhs}L on ${freshPlayer.name}`
       );
-
-      // ── Step 11: Reset timer to 10 seconds ────────────────────────────────
-      const engine = getAuctionEngine(roomId, io);
-      const timerService = getTimerService(io);
-      await timerService.resetTimer(roomId, async () => {
-        // Need a fresh entry for the expiry handler
-        const { getNextPlayer } = await import('../../services/queueManager');
-        const entry = await getNextPlayer(roomId);
-        if (entry) {
-          await engine.handleTimerExpiry(entry);
-        }
-      });
 
       // ── Step 12: Async write to PostgreSQL audit trail ────────────────────
       // getRoomMemberByFranchise + insertBid — fire-and-forget

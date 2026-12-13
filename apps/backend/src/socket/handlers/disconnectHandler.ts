@@ -38,6 +38,9 @@ import { HostDeadManService } from '../../services/hostDeadManService';
 import { TeardownService } from '../../services/teardownService';
 
 const OFFLINE_GRACE_MS = 60_000; // 60 seconds grace period
+export const HOST_DISCONNECT_GRACE_MS = 5_000; // Absorbs route navigation & quick refresh
+
+const hostDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
  * Register the disconnect handler for a specific socket.
@@ -85,9 +88,31 @@ export function registerDisconnectHandler(
       if (!room) return;
 
       // ── Host Dead Man's Switch ──
-      // If host disconnected during active auction, freeze timer & start 60s recovery window immediately
+      // Defer briefly so route changes (/lobby -> /auction) and rapid refreshes
+      // do not falsely pause the auction timer; trigger recovery if still offline.
       if (room.host_user_id === userId && room.status === 'active') {
-        await HostDeadManService.handleHostDisconnect(room.id, userId, io);
+        const existingTimer = hostDisconnectTimers.get(room.id);
+        if (existingTimer) clearTimeout(existingTimer);
+
+        const hostCheckTimer = setTimeout(async () => {
+          hostDisconnectTimers.delete(room.id);
+          try {
+            const presenceValue = await redis.hget(
+              REDIS_KEYS.presence(roomCode),
+              userId
+            );
+            if (presenceValue !== '0') return;
+
+            await HostDeadManService.handleHostDisconnect(room.id, userId, io);
+          } catch (timerErr) {
+            console.error(
+              '[DisconnectHandler] Delayed host disconnect check failed:',
+              timerErr
+            );
+          }
+        }, HOST_DISCONNECT_GRACE_MS);
+
+        hostDisconnectTimers.set(room.id, hostCheckTimer);
       }
     } catch (err) {
       console.error('[DisconnectHandler] Error during host disconnect check:', err);

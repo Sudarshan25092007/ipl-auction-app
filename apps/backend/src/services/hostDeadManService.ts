@@ -23,7 +23,11 @@ import { redis } from '../redis/client';
 import { REDIS_KEYS } from '../redis/keys';
 import { getTimerService } from './timerService';
 import { getAuctionEngine, removeAuctionEngine } from './auctionEngine';
-import { getRoomById, updateRoomStatus } from '../db/queries/rooms';
+import {
+  getRoomById,
+  transitionRoomStatusIfHost,
+  updateRoomStatus,
+} from '../db/queries/rooms';
 import { appendBidEvent } from '../db/queries/auction';
 import { SOCKET_EVENTS } from '@ipl-auction/shared';
 
@@ -41,12 +45,14 @@ export class HostDeadManService {
     hostUserId: string,
     io: Server
   ): Promise<void> {
-    const room = await getRoomById(roomId);
+    // Atomically claim the active -> waiting_host transition so duplicate disconnect triggers cannot race
+    const room = await transitionRoomStatusIfHost(
+      roomId,
+      hostUserId,
+      'active',
+      'waiting_host'
+    );
     if (!room) return;
-
-    // Only activate dead man switch if room was active and the departing user is indeed the host
-    if (room.host_user_id !== hostUserId) return;
-    if (room.status !== 'active') return;
 
     console.info(
       `[HostDeadMan] Host ${hostUserId} disconnected from active room ${room.invite_code} (${roomId}). Initiating 60s recovery window.`
@@ -56,8 +62,7 @@ export class HostDeadManService {
     const timerService = getTimerService(io);
     const frozenRemainingSeconds = await timerService.pauseTimer(roomId);
 
-    // 2. Transition room state to waiting_host in DB and Redis
-    await updateRoomStatus(roomId, 'waiting_host');
+    // 2. Sync waiting_host state to Redis
     await redis.set(REDIS_KEYS.auctionState(roomId), 'waiting_host');
 
     // 3. Generate a unique deadman recovery token
@@ -111,14 +116,15 @@ export class HostDeadManService {
     hostUserId: string,
     io: Server
   ): Promise<boolean> {
-    const room = await getRoomById(roomId);
+    // Atomically claim the waiting_host -> active transition so concurrent
+    // room:join + auction:state_sync_request calls never double-resume.
+    const room = await transitionRoomStatusIfHost(
+      roomId,
+      hostUserId,
+      'waiting_host',
+      'active'
+    );
     if (!room) return false;
-
-    // Verify user is the host
-    if (room.host_user_id !== hostUserId) return false;
-
-    // Check if room is waiting for host
-    if (room.status !== 'waiting_host') return false;
 
     console.info(
       `[HostDeadMan] Host ${hostUserId} reconnected to room ${room.invite_code} (${roomId}). Restoring auction state.`
@@ -134,9 +140,6 @@ export class HostDeadManService {
     await redis.del(REDIS_KEYS.hostDeadmanToken(roomId));
     await redis.del(REDIS_KEYS.hostDeadmanDeadline(roomId));
 
-    // Transition back to active
-    await updateRoomStatus(roomId, 'active');
-
     // Resume the auction timer
     const timerService = getTimerService(io);
     const engine = getAuctionEngine(roomId, io);
@@ -150,6 +153,16 @@ export class HostDeadManService {
     };
 
     await timerService.resumeTimer(roomId, expiryCallback);
+
+    // Ensure Redis auctionState doesn't stay stuck on 'waiting_host' if timer had 0s paused
+    const currentState = await redis.get(REDIS_KEYS.auctionState(roomId));
+    if (currentState === 'waiting_host') {
+      const currentBidder = await redis.get(REDIS_KEYS.currentBidder(roomId));
+      await redis.set(
+        REDIS_KEYS.auctionState(roomId),
+        currentBidder ? 'bidding' : 'player_up'
+      );
+    }
 
     // Broadcast resumption
     const remainingSeconds = await timerService.getRemainingSeconds(roomId);

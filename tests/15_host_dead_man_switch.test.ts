@@ -1,10 +1,16 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { Client } from 'pg';
 import { createRoom, updateRoomStatus, getRoomById } from '../apps/backend/src/db/queries/rooms';
 import { HostDeadManService } from '../apps/backend/src/services/hostDeadManService';
 import { getTimerService } from '../apps/backend/src/services/timerService';
+import {
+  HOST_DISCONNECT_GRACE_MS,
+  registerDisconnectHandler,
+} from '../apps/backend/src/socket/handlers/disconnectHandler';
+import { SOCKET_EVENTS } from '../packages/shared/src';
 import { redis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
+import type { AuthenticatedSocket } from '../apps/backend/src/socket/middleware/socketAuth';
 
 const mockIo = {
   to: (_channel: string) => ({
@@ -120,5 +126,86 @@ describe("Host Dead Man's Switch Integration Tests", () => {
 
     const terminatedRoom = await getRoomById(room.id);
     expect(terminatedRoom?.status).toBe('terminated');
+  }, 20000);
+
+  it('should allow only one concurrent handleHostReconnect call to resume the auction', async () => {
+    const emitted: Array<{ event: string; payload: any }> = [];
+    const trackingIo = {
+      to: (_channel: string) => ({
+        to: (_secondChannel: string) => ({
+          emit: (event: string, payload: any) => {
+            emitted.push({ event, payload });
+          },
+        }),
+        emit: (event: string, payload: any) => {
+          emitted.push({ event, payload });
+        },
+      }),
+    } as any;
+
+    const room = await createRoom(hostUserId);
+    await updateRoomStatus(room.id, 'active');
+
+    const timerService = getTimerService(trackingIo);
+    await timerService.startTimer(room.id, 30, async () => {});
+
+    await HostDeadManService.handleHostDisconnect(room.id, hostUserId, trackingIo);
+
+    const results = await Promise.all([
+      HostDeadManService.handleHostReconnect(room.id, hostUserId, trackingIo),
+      HostDeadManService.handleHostReconnect(room.id, hostUserId, trackingIo),
+    ]);
+
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(results.filter((r) => !r)).toHaveLength(1);
+
+    const resumedEvents = emitted.filter((e) => e.event === SOCKET_EVENTS.AUCTION_RESUMED);
+    // timerService.resumeTimer emits 'auction:resumed' once + HostDeadManService emits AUCTION_RESUMED once
+    // Critically, a second concurrent handleHostReconnect must NOT double-fire HostDeadManService's event.
+    const deadmanResumedPayloads = resumedEvents.filter((e) => e.payload?.roomId === room.id);
+    expect(deadmanResumedPayloads).toHaveLength(1);
+
+    const activeRoom = await getRoomById(room.id);
+    expect(activeRoom?.status).toBe('active');
+    timerService.clearTimer(room.id);
+    await redis.del(REDIS_KEYS.timerDeadline(room.id));
+  }, 20000);
+
+  it('should absorb brief host disconnect during grace period when host reconnects quickly', async () => {
+    const trackingIo = {
+      to: (_channel: string) => ({
+        to: (_secondChannel: string) => ({ emit: () => {} }),
+        emit: () => {},
+      }),
+    } as any;
+
+    const room = await createRoom(hostUserId);
+    await updateRoomStatus(room.id, 'active');
+
+    const listeners: Record<string, Function> = {};
+    const mockHostSocket = {
+      data: {
+        user: { id: hostUserId, username: 'DeadManHost', email: 'deadman_host@test.com' },
+        roomCode: room.invite_code,
+        roomId: room.id,
+        franchise: null,
+      },
+      on: vi.fn((event: string, handler: Function) => {
+        listeners[event] = handler;
+      }),
+    } as unknown as AuthenticatedSocket;
+
+    registerDisconnectHandler(trackingIo, mockHostSocket);
+    await listeners['disconnect']('client namespace disconnect');
+
+    // Simulate host remounting /auction within navigation grace period
+    await redis.hset(REDIS_KEYS.presence(room.invite_code), hostUserId, '1');
+
+    // Wait past HOST_DISCONNECT_GRACE_MS and verify dead man switch did NOT falsely pause room
+    await new Promise((resolve) => setTimeout(resolve, HOST_DISCONNECT_GRACE_MS + 350));
+
+    const stillActiveRoom = await getRoomById(room.id);
+    expect(stillActiveRoom?.status).toBe('active');
+    await redis.del(REDIS_KEYS.presence(room.invite_code));
   }, 20000);
 });
