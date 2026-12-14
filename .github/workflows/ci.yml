@@ -70,8 +70,10 @@ jobs:
           pnpm --filter @ipl-auction/database run migrate
           pnpm --filter @ipl-auction/database run seed
 
-      - name: Check TypeScript Types
-        run: pnpm run typecheck
+      - name: Check TypeScript Types & Backend Lint
+        run: |
+          pnpm run typecheck
+          pnpm --filter @ipl-auction/backend run lint
 
       - name: Run Backend & Integration Tests (Postgres + Redis)
         run: pnpm run test:backend
