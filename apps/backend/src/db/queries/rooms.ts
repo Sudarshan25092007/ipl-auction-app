@@ -178,6 +178,19 @@ export async function transitionRoomStatusIfHost(
 }
 
 /**
+ * Marks any orphaned 'active' or 'waiting_host' rooms as 'terminated' on server boot.
+ */
+export async function terminateStaleActiveRoomsOnBoot(): Promise<string[]> {
+  const result = await pool.query<{ id: string }>(
+    `UPDATE rooms
+     SET status = 'terminated', updated_at = NOW()
+     WHERE status IN ('active', 'waiting_host')
+     RETURNING id`
+  );
+  return result.rows.map((row) => row.id);
+}
+
+/**
  * Add a user to a room as a member.
  * Idempotent: ON CONFLICT DO NOTHING means calling it twice doesn't error.
  * Returns the room_member row (existing or newly created).

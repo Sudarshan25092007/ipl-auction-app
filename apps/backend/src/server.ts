@@ -25,6 +25,7 @@ import './config/dotenv';
 
 import app from './app';
 import { initSocketServer } from './socket';
+import { HostDeadManService } from './services/hostDeadManService';
 
 const PORT = parseInt(process.env.PORT ?? '3001', 10);
 
@@ -40,6 +41,10 @@ httpServer.listen(PORT, () => {
   console.info(`🚀 Backend running on   http://localhost:${PORT}`);
   console.info(`🔌 Socket.IO running on ws://localhost:${PORT}`);
   console.info(`❤️  Health check at     http://localhost:${PORT}/health`);
+
+  HostDeadManService.cleanupStaleRoomsOnBoot().catch((err) => {
+    console.error('[StartupRecovery] Stale active room cleanup failed:', err);
+  });
 });
 
 // ─── Graceful Shutdown ─────────────────────────────────────────────────────────

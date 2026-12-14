@@ -42,6 +42,8 @@ export default function AuctionPage({
 
   const [roomCode, setRoomCode] = useState<string>('');
   const [hostUserId, setHostUserId] = useState<string | null>(null);
+  const [roomStatus, setRoomStatus] = useState<string>('lobby');
+  const [isStartingAuction, setIsStartingAuction] = useState(false);
   const [roomParticipants, setRoomParticipants] = useState<
     Array<{ userId: string; franchise: FranchiseName | null }>
   >([]);
@@ -157,6 +159,9 @@ export default function AuctionPage({
           participants: Array<{ userId: string; franchise: FranchiseName | null }>;
         }>(`/rooms/${roomCode}`);
         setHostUserId(roomRes.room.hostUserId);
+        if (roomRes.room.status) {
+          setRoomStatus(roomRes.room.status);
+        }
         if (roomRes.participants) {
           setRoomParticipants(roomRes.participants);
         }
@@ -223,6 +228,7 @@ export default function AuctionPage({
     if (!socket || !isConnected) return;
 
     const onRoomError = (payload: { message?: string }) => {
+      setIsStartingAuction(false);
       if (payload?.message) {
         setErrorMessage(payload.message);
         setTimeout(() => setErrorMessage(null), 5000);
@@ -330,7 +336,8 @@ export default function AuctionPage({
 
   // 5. Handle Start Auction (Host action from idle state)
   const handleStartAuction = () => {
-    if (!socket || !isConnected || !isHost || !roomCode) return;
+    if (!socket || !isConnected || !isHost || !roomCode || isStartingAuction) return;
+    setIsStartingAuction(true);
     socket.emit(SOCKET_EVENTS.START_AUCTION, { roomCode });
   };
 
@@ -534,19 +541,23 @@ export default function AuctionPage({
                 </p>
               </div>
 
-              {isHost ? (
+              {isHost && roomStatus === 'lobby' ? (
                 <button
                   id="start-auction-live-btn"
                   onClick={handleStartAuction}
-                  disabled={!isConnected}
+                  disabled={!isConnected || isStartingAuction}
                   className="px-8 py-4 bg-gradient-to-r from-amber-500 via-orange-500 to-yellow-500 hover:from-amber-600 hover:to-yellow-600 text-slate-950 font-black text-base rounded-2xl shadow-xl shadow-orange-500/20 active:scale-95 transition-all cursor-pointer flex items-center gap-3 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <span>🚀</span> Start Live Auction
+                  <span>🚀</span> {isStartingAuction ? 'Starting Auction...' : 'Start Live Auction'}
                 </button>
               ) : (
                 <div className="flex items-center gap-2 text-xs font-bold text-cyan-400 bg-cyan-500/10 px-4 py-2 rounded-xl border border-cyan-500/20">
                   <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                  <span>Waiting for host to start auction...</span>
+                  <span>
+                    {roomStatus === 'lobby'
+                      ? 'Waiting for host to start auction...'
+                      : 'Initializing live auction arena...'}
+                  </span>
                 </div>
               )}
             </div>

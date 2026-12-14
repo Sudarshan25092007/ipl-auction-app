@@ -525,9 +525,6 @@ export function registerAuctionHandlers(
           await redis.del(REDIS_KEYS.timerDeadline(roomId));
           await redis.del(`${REDIS_KEYS.timerDeadline(roomId)}:paused`);
           await engine.endAuction();
-          io.to(roomCode).to(roomId).emit(SOCKET_EVENTS.AUCTION_COMPLETE, {
-            allFranchiseStates: await loadAllFranchiseStates(roomId),
-          });
           console.info(
             `[HostControl] Auction ended early by host (${username}) for room ${roomCode}`
           );

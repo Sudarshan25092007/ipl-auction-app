@@ -139,8 +139,15 @@ export async function getHistoricalAuctionDetail(
      JOIN users u ON u.id = r.host_user_id
      WHERE (r.id::text = $1 OR r.invite_code = UPPER($1))
        AND r.status IN ('completed', 'terminated')
+       AND (
+         r.host_user_id = $2
+         OR EXISTS (
+           SELECT 1 FROM room_members rm
+           WHERE rm.room_id = r.id AND rm.user_id = $2
+         )
+       )
      LIMIT 1`,
-    [roomIdOrCode]
+    [roomIdOrCode, userId]
   );
 
   if (!roomRes.rows[0]) {

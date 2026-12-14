@@ -208,4 +208,39 @@ describe("Host Dead Man's Switch Integration Tests", () => {
     expect(stillActiveRoom?.status).toBe('active');
     await redis.del(REDIS_KEYS.presence(room.invite_code));
   }, 20000);
+
+  it('should terminate stale active and waiting_host rooms on server boot cleanup without affecting lobby rooms', async () => {
+    const activeRoom = await createRoom(hostUserId);
+    const waitingRoom = await createRoom(hostUserId);
+    const lobbyRoom = await createRoom(hostUserId);
+
+    await updateRoomStatus(activeRoom.id, 'active');
+    await updateRoomStatus(waitingRoom.id, 'waiting_host');
+
+    await redis.set(REDIS_KEYS.timerDeadline(activeRoom.id), (Date.now() + 30000).toString());
+    await redis.set(REDIS_KEYS.hostDeadmanToken(waitingRoom.id), 'stale-token-123');
+
+    const cleanedIds = await HostDeadManService.cleanupStaleRoomsOnBoot();
+
+    expect(cleanedIds).toContain(activeRoom.id);
+    expect(cleanedIds).toContain(waitingRoom.id);
+    expect(cleanedIds).not.toContain(lobbyRoom.id);
+
+    expect((await getRoomById(activeRoom.id))?.status).toBe('terminated');
+    expect((await getRoomById(waitingRoom.id))?.status).toBe('terminated');
+    expect((await getRoomById(lobbyRoom.id))?.status).toBe('lobby');
+
+    expect(await redis.get(REDIS_KEYS.timerDeadline(activeRoom.id))).toBeNull();
+    expect(await redis.get(REDIS_KEYS.hostDeadmanToken(waitingRoom.id))).toBeNull();
+    expect(await redis.get(REDIS_KEYS.auctionState(activeRoom.id))).toBe('complete');
+
+    const auditRes = await client.query(
+      `SELECT payload FROM bid_events WHERE room_id = $1 AND event_type = 'auction_completed'`,
+      [activeRoom.id]
+    );
+    expect(auditRes.rows.some((r) => r.payload?.reason === 'server_restart')).toBe(true);
+
+    await redis.del(REDIS_KEYS.auctionState(activeRoom.id));
+    await redis.del(REDIS_KEYS.auctionState(waitingRoom.id));
+  }, 20000);
 });

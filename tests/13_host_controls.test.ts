@@ -392,4 +392,62 @@ describe('Phase 8: Host In-Auction Administration Controls', () => {
 
     timerService.clearTimer(testRoomId);
   }, 20000);
+
+  it('Resume & End Controls: should restore player_up when currentBidder is empty and emit AUCTION_COMPLETE once on end', async () => {
+    const emittedEvents: Array<{ channel: string; event: string; payload: any }> = [];
+    const mockIo = {
+      to: (channel: string) => ({
+        to: (channel2: string) => ({
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel: `${channel}:${channel2}`, event, payload });
+          },
+        }),
+        emit: (event: string, payload: any) => {
+          emittedEvents.push({ channel, event, payload });
+        },
+      }),
+    } as any;
+
+    const hostSocket = {
+      data: {
+        user: { id: hostUserId, username: 'host_master', email: 'host_control_user@example.com' },
+        roomCode: testRoomCode,
+        roomId: testRoomId,
+      },
+      emit: (event: string, payload: any) => {
+        emittedEvents.push({ channel: 'private', event, payload });
+      },
+      on: vi.fn(),
+    } as unknown as AuthenticatedSocket;
+
+    const listeners: Record<string, Function> = {};
+    (hostSocket.on as any).mockImplementation((event: string, handler: Function) => {
+      listeners[event] = handler;
+    });
+    registerAuctionHandlers(mockIo, hostSocket);
+
+    // 1. Pause with NO currentBidder -> resume should restore 'player_up' (not 'bidding')
+    await redis.del(REDIS_KEYS.currentBidder(testRoomId));
+    await redis.set(REDIS_KEYS.currentBid(testRoomId), '0');
+
+    const timerService = getTimerService(mockIo);
+    await timerService.startTimer(testRoomId, 20, async () => {});
+
+    await listeners['host:control']({ roomCode: testRoomCode, action: 'pause' });
+    expect(await redis.get(REDIS_KEYS.auctionState(testRoomId))).toBe('paused');
+
+    await listeners['host:control']({ roomCode: testRoomCode, action: 'resume' });
+    expect(await redis.get(REDIS_KEYS.auctionState(testRoomId))).toBe('player_up');
+
+    // 2. Host ends auction early -> AUCTION_COMPLETE should be broadcast ONCE
+    await listeners['host:control']({ roomCode: testRoomCode, action: 'end' });
+    const completeEvents = emittedEvents.filter(
+      (e) => e.event === SOCKET_EVENTS.AUCTION_COMPLETE
+    );
+    expect(completeEvents).toHaveLength(1);
+    expect(timerService.isTimerActive(testRoomId)).toBe(false);
+
+    // Restore room status back to 'lobby' for clean state isolation
+    await client.query(`UPDATE rooms SET status = 'lobby' WHERE id = $1`, [testRoomId]);
+  }, 20000);
 });

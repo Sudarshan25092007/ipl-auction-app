@@ -25,6 +25,7 @@ import { getTimerService } from './timerService';
 import { getAuctionEngine, removeAuctionEngine } from './auctionEngine';
 import {
   getRoomById,
+  terminateStaleActiveRoomsOnBoot,
   transitionRoomStatusIfHost,
   updateRoomStatus,
 } from '../db/queries/rooms';
@@ -249,5 +250,46 @@ export class HostDeadManService {
     if (!deadlineStr) return 0;
     const remainingMs = parseInt(deadlineStr, 10) - Date.now();
     return Math.max(0, Math.ceil(remainingMs / 1000));
+  }
+
+  /**
+   * Single-instance boot recovery: cleanly terminates any rooms left in
+   * 'active' or 'waiting_host' status before restart so clients never see zombie timers.
+   */
+  static async cleanupStaleRoomsOnBoot(): Promise<string[]> {
+    const staleIds = await terminateStaleActiveRoomsOnBoot();
+    if (staleIds.length === 0) return [];
+
+    console.warn(
+      `[StartupRecovery] Terminating ${staleIds.length} stale active/waiting_host room(s) from prior run.`
+    );
+
+    await Promise.all(
+      staleIds.map(async (roomId) => {
+        await Promise.all([
+          redis.del(REDIS_KEYS.timerDeadline(roomId)),
+          redis.del(`${REDIS_KEYS.timerDeadline(roomId)}:paused`),
+          redis.del(REDIS_KEYS.hostDeadmanToken(roomId)),
+          redis.del(REDIS_KEYS.hostDeadmanDeadline(roomId)),
+          redis.set(REDIS_KEYS.auctionState(roomId), 'complete'),
+          appendBidEvent({
+            roomId,
+            eventType: 'auction_completed',
+            payload: {
+              terminated: true,
+              reason: 'server_restart',
+              terminatedAt: new Date().toISOString(),
+            },
+          }).catch((err) => {
+            console.error(
+              `[StartupRecovery] Failed to write audit log for room ${roomId}:`,
+              err
+            );
+          }),
+        ]);
+      })
+    );
+
+    return staleIds;
   }
 }

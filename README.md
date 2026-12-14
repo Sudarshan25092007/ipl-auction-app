@@ -457,7 +457,8 @@ The core auction platform is fully operational and verified:
 - Automated failure recovery via Host Dead Man's Switch (60s) and idempotent TeardownService.
 - Scarcity-calibrated player pool generator and historical ledger audit trails.
 - Redesigned 3-column live auction board, locker room lobby, and manager presence alerts.
-- 18 test suites passing (78/78 tests), 0 TypeScript compilation errors, and successful production builds.
+- Single-instance Socket.IO/Timer runtime: on server boot, any rooms left in `'active'` or `'waiting_host'` status from a prior run are safely transitioned to `'terminated'`.
+- Automated test suites passing, 0 TypeScript compilation errors, and successful production builds.
 
 ### Next Phase: Gamification & Squad Evaluation Layer *(Planned)*
 The next engineering phase will introduce a post-auction competitive evaluation engine:

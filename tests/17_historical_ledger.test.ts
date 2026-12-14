@@ -11,11 +11,14 @@ describe('Historical Ledger (/history) Integration Tests', () => {
   let client: Client;
   let userId: string;
   let authToken: string;
+  let outsiderUserId: string;
+  let outsiderToken: string;
   let completedRoomId: string;
   let completedRoomCode: string;
   let testPlayerId: string;
 
   const testEmail = `history_test_${Date.now()}@test.com`;
+  const outsiderEmail = `history_outsider_${Date.now()}@test.com`;
 
   beforeAll(async () => {
     const dbUrl = process.env.DATABASE_URL;
@@ -39,6 +42,17 @@ describe('Historical Ledger (/history) Integration Tests', () => {
       process.env.JWT_SECRET!
     );
 
+    const o = await client.query(
+      `INSERT INTO users (email, username, password_hash) VALUES ($1, 'HistoryOutsider', 'hash') RETURNING id`,
+      [outsiderEmail]
+    );
+    outsiderUserId = o.rows[0].id;
+
+    outsiderToken = sign(
+      { sub: outsiderUserId, email: outsiderEmail, username: 'HistoryOutsider' },
+      process.env.JWT_SECRET!
+    );
+
     // Get a player id
     const p = await client.query(`SELECT id FROM players LIMIT 1`);
     testPlayerId = p.rows[0].id;
@@ -46,9 +60,9 @@ describe('Historical Ledger (/history) Integration Tests', () => {
 
   afterAll(async () => {
     if (client) {
-      await client.query(`DELETE FROM bid_events WHERE user_id IN (SELECT id FROM users WHERE email = $1)`, [testEmail]);
-      await client.query(`DELETE FROM rooms WHERE host_user_id IN (SELECT id FROM users WHERE email = $1)`, [testEmail]);
-      await client.query(`DELETE FROM users WHERE email = $1`, [testEmail]);
+      await client.query(`DELETE FROM bid_events WHERE user_id IN (SELECT id FROM users WHERE email IN ($1, $2))`, [testEmail, outsiderEmail]);
+      await client.query(`DELETE FROM rooms WHERE host_user_id IN (SELECT id FROM users WHERE email IN ($1, $2))`, [testEmail, outsiderEmail]);
+      await client.query(`DELETE FROM users WHERE email IN ($1, $2)`, [testEmail, outsiderEmail]);
       await client.end();
     }
   }, 30000);
@@ -119,4 +133,19 @@ describe('Historical Ledger (/history) Integration Tests', () => {
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.history)).toBe(true);
   });
+
+  it('should block non-members from viewing GET /history/:code detail while allowing participants', async () => {
+    const outsiderRes = await request(app)
+      .get(`/history/${completedRoomCode}`)
+      .set('Authorization', `Bearer ${outsiderToken}`);
+
+    expect(outsiderRes.status).toBe(404);
+
+    const participantRes = await request(app)
+      .get(`/history/${completedRoomCode}`)
+      .set('Authorization', `Bearer ${authToken}`);
+
+    expect(participantRes.status).toBe(200);
+    expect(participantRes.body.detail?.roomCode).toBe(completedRoomCode);
+  }, 20000);
 });

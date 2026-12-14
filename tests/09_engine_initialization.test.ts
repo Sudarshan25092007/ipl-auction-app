@@ -4,10 +4,18 @@ import { redis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
 import {
   TimerService,
+  getTimerService,
   resetTimerServiceInstance,
 } from '../apps/backend/src/services/timerService';
 import { AuctionEngine } from '../apps/backend/src/services/auctionEngine';
-import { createRoom } from '../apps/backend/src/db/queries/rooms';
+import {
+  createRoom,
+  claimFranchise,
+  getRoomById,
+  updateRoomStatus,
+} from '../apps/backend/src/db/queries/rooms';
+import { registerRoomHandlers } from '../apps/backend/src/socket/handlers/roomHandler';
+import type { AuthenticatedSocket } from '../apps/backend/src/socket/middleware/socketAuth';
 import { SOCKET_EVENTS } from '../packages/shared/src';
 
 describe('Authoritative TimerService & AuctionEngine Initialization Integration Tests', () => {
@@ -211,6 +219,80 @@ describe('Authoritative TimerService & AuctionEngine Initialization Integration 
       await redis.del(REDIS_KEYS.currentPlayer(testRoomId));
       await redis.del(REDIS_KEYS.auctionState(testRoomId));
       await redis.del(REDIS_KEYS.currentBid(testRoomId));
+    }, 20000);
+
+    it('should serialize concurrent room:start_auction and block restart once active', async () => {
+      const startRoom = await createRoom(testUserId);
+      await claimFranchise(startRoom.id, testUserId, 'Mumbai Indians');
+
+      const startEvents: Array<{ channel: string; event: string; payload: any }> = [];
+      const roomMockIo = {
+        to: (ch1: string) => ({
+          to: (ch2: string) => ({
+            emit: (event: string, payload: any) => {
+              startEvents.push({ channel: `${ch1}:${ch2}`, event, payload });
+            },
+          }),
+          emit: (event: string, payload: any) => {
+            startEvents.push({ channel: ch1, event, payload });
+          },
+        }),
+      } as any;
+
+      const listeners: Record<string, Function> = {};
+      const mockSocket = {
+        data: {
+          user: { id: testUserId, username: 'engine_host', email: 'engine_test_host@example.com' },
+        },
+        emit: (event: string, payload: any) => {
+          startEvents.push({ channel: 'private', event, payload });
+        },
+        on: vi.fn((event: string, handler: Function) => {
+          listeners[event] = handler;
+        }),
+      } as unknown as AuthenticatedSocket;
+
+      registerRoomHandlers(roomMockIo, mockSocket);
+      const startSpy = vi
+        .spyOn(AuctionEngine.prototype, 'startAuction')
+        .mockResolvedValue(undefined);
+
+      try {
+        await Promise.all([
+          listeners[SOCKET_EVENTS.START_AUCTION]({ roomCode: startRoom.invite_code }),
+          listeners[SOCKET_EVENTS.START_AUCTION]({ roomCode: startRoom.invite_code }),
+        ]);
+
+        const startingEvents = startEvents.filter((e) => e.event === 'room:auction_starting');
+        const errorEvents = startEvents.filter((e) => e.event === 'room:error');
+
+        expect(startingEvents).toHaveLength(1);
+        expect(errorEvents).toHaveLength(1);
+        expect(startSpy).toHaveBeenCalledTimes(1);
+
+        const updated = await getRoomById(startRoom.id);
+        expect(updated?.status).toBe('active');
+      } finally {
+        startSpy.mockRestore();
+        await client.query('DELETE FROM room_members WHERE room_id = $1', [startRoom.id]);
+        await client.query('DELETE FROM rooms WHERE id = $1', [startRoom.id]);
+      }
+    }, 20000);
+
+    it('should abort advanceToNextPlayer when room is terminated/completed (halts post-sleep leak)', async () => {
+      const haltRoom = await createRoom(testUserId);
+      await updateRoomStatus(haltRoom.id, 'terminated');
+      await redis.set(REDIS_KEYS.auctionState(haltRoom.id), 'complete');
+
+      const engine = new AuctionEngine(mockIo, haltRoom.id);
+      await engine.advanceToNextPlayer();
+
+      const timerService = getTimerService(mockIo);
+      expect(timerService.isTimerActive(haltRoom.id)).toBe(false);
+
+      await redis.del(REDIS_KEYS.auctionState(haltRoom.id));
+      await client.query('DELETE FROM room_members WHERE room_id = $1', [haltRoom.id]);
+      await client.query('DELETE FROM rooms WHERE id = $1', [haltRoom.id]);
     }, 20000);
   });
 });

@@ -217,7 +217,11 @@ export class TimerService {
     const remainingSeconds = pausedStr ? parseInt(pausedStr, 10) : 0;
     if (remainingSeconds > 0) {
       await redis.del(`${REDIS_KEYS.timerDeadline(roomId)}:paused`);
-      await redis.set(REDIS_KEYS.auctionState(roomId), 'bidding');
+      const currentBidder = await redis.get(REDIS_KEYS.currentBidder(roomId));
+      await redis.set(
+        REDIS_KEYS.auctionState(roomId),
+        currentBidder ? 'bidding' : 'player_up'
+      );
       this.io.to(roomId).emit('auction:resumed', { secondsLeft: remainingSeconds });
       await this.startTimer(roomId, remainingSeconds, onExpiry);
     }

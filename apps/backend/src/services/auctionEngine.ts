@@ -61,8 +61,7 @@ import {
   appendBidEvent,
   getRoomMemberByFranchise,
 } from '../db/queries/auction';
-import { updateRoomStatus } from '../db/queries/rooms';
-import { getMembersForRoom } from '../db/queries/rooms';
+import { getRoomById, getMembersForRoom, updateRoomStatus } from '../db/queries/rooms';
 
 export class AuctionEngine {
   constructor(
@@ -102,6 +101,27 @@ export class AuctionEngine {
     await this.advanceToNextPlayer();
   }
 
+  /**
+   * Checks whether the auction has completed, been terminated (host timeout/restart),
+   * or is frozen waiting for host recovery — preventing delayed sleep callbacks from
+   * advancing into the next player or starting a phantom timer.
+   */
+  private async isAuctionHalted(): Promise<boolean> {
+    const [room, redisState] = await Promise.all([
+      getRoomById(this.roomId),
+      redis.get(REDIS_KEYS.auctionState(this.roomId)),
+    ]);
+    if (!room) return true;
+    if (
+      room.status === 'completed' ||
+      room.status === 'terminated' ||
+      room.status === 'waiting_host'
+    ) {
+      return true;
+    }
+    return redisState === 'complete' || redisState === 'waiting_host';
+  }
+
   // ─── advanceToNextPlayer ─────────────────────────────────────────────────────
 
   /**
@@ -109,6 +129,8 @@ export class AuctionEngine {
    * If queue is exhausted, calls endAuction().
    */
   async advanceToNextPlayer(): Promise<void> {
+    if (await this.isAuctionHalted()) return;
+
     const nextEntry = await getNextPlayer(this.roomId);
 
     if (!nextEntry) {
@@ -122,6 +144,7 @@ export class AuctionEngine {
       await this.emitPhaseTransition();
       // Pause 5 seconds for the frontend interstitial before continuing
       await sleep(5_000);
+      if (await this.isAuctionHalted()) return;
     }
 
     const { player, phase, position } = nextEntry;
@@ -374,6 +397,7 @@ export class AuctionEngine {
 
     // 3-second pause before advancing (matches SoldOverlay animation duration)
     await sleep(SOLD_PAUSE_MS);
+    if (await this.isAuctionHalted()) return;
     await this.advanceToNextPlayer();
   }
 
@@ -408,6 +432,7 @@ export class AuctionEngine {
     });
 
     await sleep(SOLD_PAUSE_MS);
+    if (await this.isAuctionHalted()) return;
     await this.advanceToNextPlayer();
   }
 
@@ -425,6 +450,11 @@ export class AuctionEngine {
    */
   async endAuction(): Promise<void> {
     console.info(`[AuctionEngine] Auction complete for room ${this.roomId}`);
+
+    const timerService = getTimerService(this.io);
+    timerService.clearTimer(this.roomId);
+    await redis.del(REDIS_KEYS.timerDeadline(this.roomId));
+    await redis.del(`${REDIS_KEYS.timerDeadline(this.roomId)}:paused`);
 
     await redis.set(REDIS_KEYS.auctionState(this.roomId), 'complete');
     await updateRoomStatus(this.roomId, 'completed');

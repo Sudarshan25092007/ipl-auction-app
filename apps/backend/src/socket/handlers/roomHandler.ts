@@ -48,7 +48,7 @@ import {
   isRoomMember,
   claimFranchise,
   allMembersHaveFranchise,
-  updateRoomStatus,
+  transitionRoomStatusIfHost,
 } from '../../db/queries/rooms';
 import { getAuctionEngine } from '../../services/auctionEngine';
 import { HostDeadManService } from '../../services/hostDeadManService';
@@ -285,10 +285,10 @@ export function registerRoomHandlers(
           return;
         }
 
-        // Only allow starting if in lobby or active (and not completed)
-        if (room.status === 'completed') {
+        // Only allow starting from 'lobby' state
+        if (room.status !== 'lobby') {
           socket.emit('room:error', {
-            message: 'This auction has already completed.',
+            message: `Cannot start auction — room is already ${room.status}.`,
           });
           return;
         }
@@ -303,9 +303,19 @@ export function registerRoomHandlers(
           return;
         }
 
-        // Transition room to active
-        if (room.status === 'lobby') {
-          await updateRoomStatus(room.id, 'active');
+        // Atomically claim the 'lobby' -> 'active' transition so concurrent
+        // double-clicks/emissions cannot restart or overwrite an active auction
+        const startedRoom = await transitionRoomStatusIfHost(
+          room.id,
+          userId,
+          'lobby',
+          'active'
+        );
+        if (!startedRoom) {
+          socket.emit('room:error', {
+            message: 'Auction start is already in progress.',
+          });
+          return;
         }
 
         // Notify all participants that the auction is starting (3s countdown)
