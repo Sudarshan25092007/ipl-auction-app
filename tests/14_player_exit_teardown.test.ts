@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Client } from 'pg';
 import { createRoom, addMemberToRoom, claimFranchise, getMembersForRoom, getRoomById } from '../apps/backend/src/db/queries/rooms';
 import { TeardownService } from '../apps/backend/src/services/teardownService';
+import { scheduleNonHostTeardownCheck } from '../apps/backend/src/socket/handlers/disconnectHandler';
 import { acquireLock, releaseLock } from '../apps/backend/src/redis/lock';
 import { redis } from '../apps/backend/src/redis/client';
 import { REDIS_KEYS } from '../apps/backend/src/redis/keys';
@@ -183,5 +184,28 @@ describe('Player Exit & Teardown Protocol Integration Tests', () => {
 
     const members = await getMembersForRoom(room.id);
     expect(members.some((m) => m.user_id === user2Id)).toBe(true);
+  }, 20000);
+
+  it('should skip delayed teardown if user reconnects, and execute teardown if user remains offline past grace window', async () => {
+    const room = await createRoom(user1Id);
+    await addMemberToRoom(room.id, user2Id);
+
+    // Case 1: Reconnect restores presence to '1' before delayed grace expires -> member stays
+    await redis.hset(REDIS_KEYS.presence(room.invite_code), user2Id, '0');
+    scheduleNonHostTeardownCheck(room.invite_code, user2Id, 'TeardownU2', mockIo, 200);
+    await redis.hset(REDIS_KEYS.presence(room.invite_code), user2Id, '1');
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    const stillPresent = await getMembersForRoom(room.id);
+    expect(stillPresent.some((m) => m.user_id === user2Id)).toBe(true);
+
+    // Case 2: Stays offline ('0') past grace window -> teardown removes member from lobby
+    await redis.hset(REDIS_KEYS.presence(room.invite_code), user2Id, '0');
+    scheduleNonHostTeardownCheck(room.invite_code, user2Id, 'TeardownU2', mockIo, 200);
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+
+    const afterOfflineTimeout = await getMembersForRoom(room.id);
+    expect(afterOfflineTimeout.some((m) => m.user_id === user2Id)).toBe(false);
+    await redis.del(REDIS_KEYS.presence(room.invite_code));
   }, 20000);
 });

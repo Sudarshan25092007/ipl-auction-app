@@ -1,38 +1,78 @@
 name: IPL Auction CI Pipeline
 
-# 1. When should this run?
 on:
+  push:
+    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
 
-# 2. What computer should GitHub use?
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
-    # 3. Spin up a temporary Redis server for our tests!
     services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ipl_auction
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
       redis:
         image: redis:7
         ports:
           - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ipl_auction
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-test-jwt-secret-must-be-32-chars-min
+      FRONTEND_URL: http://localhost:3000
+      GOOGLE_CLIENT_ID: ci-mock-google-client-id
+      GOOGLE_CLIENT_SECRET: ci-mock-google-client-secret
+      GOOGLE_CALLBACK_URL: http://localhost:3001/auth/google/callback
 
     steps:
-      # 4. Download your code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # 5. Install Node.js and PNPM
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
-      - run: npm install -g pnpm
-      - run: pnpm install
+          node-version: '20'
+          cache: 'pnpm'
 
-      # 6. Run the Checks!
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Shared Package
+        run: pnpm --filter @ipl-auction/shared build
+
+      - name: Run Database Migrations & Seed
+        run: |
+          pnpm --filter @ipl-auction/database run migrate
+          pnpm --filter @ipl-auction/database run seed
+
       - name: Check TypeScript Types
         run: pnpm run typecheck
-      
-      - name: Run Backend Tests (Redis Locks)
+
+      - name: Run Backend & Integration Tests (Postgres + Redis)
         run: pnpm run test:backend
+
+      - name: Build Monorepo Apps
+        run: pnpm run build

@@ -119,31 +119,45 @@ export function registerDisconnectHandler(
     }
 
     // Deferred teardown / user_left check
-    setTimeout(async () => {
-      try {
-        const presenceValue = await redis.hget(
-          REDIS_KEYS.presence(roomCode),
-          userId
-        );
-
-        // presenceValue === '1' means they reconnected — do nothing
-        if (presenceValue !== '0') return;
-
-        // If still offline, execute authoritative teardown
-        await TeardownService.teardownManager(roomCode, userId, io, {
-          username,
-          reason: 'disconnect_timeout',
-        });
-
-        console.info(
-          `[Disconnect] ${username} confirmed offline after 60s grace period. Teardown executed.`
-        );
-      } catch (err) {
-        console.warn(
-          '[DisconnectHandler] Delayed user_left Redis check failed — skipping:',
-          (err as Error).message
-        );
-      }
-    }, OFFLINE_GRACE_MS);
+    scheduleNonHostTeardownCheck(roomCode, userId, username, io);
   });
+}
+
+/**
+ * Schedules authoritative teardown after `graceMs` (default 60s) if the
+ * disconnected manager has not restored Redis presence to `'1'`.
+ */
+export function scheduleNonHostTeardownCheck(
+  roomCode: string,
+  userId: string,
+  username: string,
+  io: Server,
+  graceMs = OFFLINE_GRACE_MS
+): ReturnType<typeof setTimeout> {
+  return setTimeout(async () => {
+    try {
+      const presenceValue = await redis.hget(
+        REDIS_KEYS.presence(roomCode),
+        userId
+      );
+
+      // presenceValue === '1' means they reconnected — do nothing
+      if (presenceValue !== '0') return;
+
+      // If still offline, execute authoritative teardown
+      await TeardownService.teardownManager(roomCode, userId, io, {
+        username,
+        reason: 'disconnect_timeout',
+      });
+
+      console.info(
+        `[Disconnect] ${username} confirmed offline after ${Math.round(graceMs / 1000)}s grace period. Teardown executed.`
+      );
+    } catch (err) {
+      console.warn(
+        '[DisconnectHandler] Delayed user_left Redis check failed — skipping:',
+        (err as Error).message
+      );
+    }
+  }, graceMs);
 }

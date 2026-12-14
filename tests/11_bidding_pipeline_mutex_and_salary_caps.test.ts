@@ -235,6 +235,24 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       }
     });
 
+    it('should automatically expire lock TTL so another caller can acquire after timeout', async () => {
+      const tokenA = await acquireLock(lockKey, 1000);
+      expect(tokenA).not.toBeNull();
+
+      // Immediately blocked before TTL expires
+      const blockedToken = await acquireLock(lockKey, 1000);
+      expect(blockedToken).toBeNull();
+
+      // Wait past the 1s EX TTL
+      await new Promise((resolve) => setTimeout(resolve, 1250));
+
+      // Lock must now be expired and re-acquirable
+      const tokenB = await acquireLock(lockKey, 1000);
+      expect(tokenB).not.toBeNull();
+      expect(tokenB).not.toBe(tokenA);
+      await releaseLock(lockKey, tokenB!);
+    }, 10000);
+
     it('should execute pipeline atomically via MULTI/EXEC against Redis', async () => {
       const k1 = 'test:pipe:k1';
       const k2 = 'test:pipe:k2';

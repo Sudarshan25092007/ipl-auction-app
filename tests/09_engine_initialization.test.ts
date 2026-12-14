@@ -156,6 +156,21 @@ describe('Authoritative TimerService & AuctionEngine Initialization Integration 
 
       timerService.clearTimer(sampleRoomId);
     });
+
+    it('should invoke onExpiry automatically when live interval ticks down to 0', async () => {
+      const timerService = new TimerService(mockIo);
+      const onExpiry = vi.fn().mockResolvedValue(undefined);
+
+      await timerService.startTimer(sampleRoomId, 2, onExpiry);
+      expect(timerService.isTimerActive(sampleRoomId)).toBe(true);
+
+      // Wait for real 1s interval ticks to reach 0 and clear deadline
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+
+      expect(onExpiry).toHaveBeenCalledTimes(1);
+      expect(timerService.isTimerActive(sampleRoomId)).toBe(false);
+      expect(await redis.get(REDIS_KEYS.timerDeadline(sampleRoomId))).toBeNull();
+    }, 10000);
   });
 
   // ─── AuctionEngine Initialization Tests ───────────────────────────────────
