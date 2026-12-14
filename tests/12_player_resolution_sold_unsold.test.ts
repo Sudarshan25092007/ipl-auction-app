@@ -91,6 +91,7 @@ describe('Phase 7: Player Resolution (Sold / Unsold) & Squad Hydration', () => {
 
   afterAll(async () => {
     if (testRoomId) {
+      await client.query('DELETE FROM bids WHERE room_id = $1', [testRoomId]);
       await client.query('DELETE FROM bid_events WHERE room_id = $1', [testRoomId]);
       await client.query('DELETE FROM squad_players WHERE room_member_id IN (SELECT id FROM room_members WHERE room_id = $1)', [testRoomId]);
       await client.query('DELETE FROM auction_queue WHERE room_id = $1', [testRoomId]);
@@ -107,6 +108,7 @@ describe('Phase 7: Player Resolution (Sold / Unsold) & Squad Hydration', () => {
   beforeEach(async () => {
     emittedEvents.length = 0;
     // Clean up DB state for test room member
+    await client.query('DELETE FROM bids WHERE room_id = $1', [testRoomId]);
     await client.query('DELETE FROM squad_players WHERE room_member_id = $1', [testRoomMemberId]);
     await client.query('DELETE FROM bid_events WHERE room_id = $1', [testRoomId]);
     await client.query(
@@ -197,9 +199,18 @@ describe('Phase 7: Player Resolution (Sold / Unsold) & Squad Hydration', () => {
     expect(queueRes.rows[0]?.status).toBe('sold');
   }, 20000);
 
-  it('Sold Branch DB Transaction: recordPlayerSold should atomically insert squad_players and deduct room_members wallet', async () => {
+  it('Sold Branch DB Transaction: recordPlayerSold should atomically insert squad_players, mark winning bid true, and deduct room_members wallet', async () => {
     const priceLakhs = 400;
     const franchise: FranchiseName = 'Chennai Super Kings';
+
+    // Seed an earlier bid (300L) and the winning bid (400L) into bids table
+    await client.query(
+      `INSERT INTO bids (id, room_id, player_id, room_member_id, amount_lakhs, is_winning_bid, placed_at)
+       VALUES
+         (gen_random_uuid(), $1, $2, $3, 300, false, NOW() - INTERVAL '5 seconds'),
+         (gen_random_uuid(), $1, $2, $3, $4, false, NOW())`,
+      [testRoomId, testPlayer.id, testRoomMemberId, priceLakhs]
+    );
 
     await recordPlayerSold({
       roomId: testRoomId,
@@ -208,6 +219,16 @@ describe('Phase 7: Player Resolution (Sold / Unsold) & Squad Hydration', () => {
       priceLakhs,
       franchise,
     });
+
+    // Check bids ledger updated: only winning 400L bid is true
+    const bidsRes = await client.query(
+      `SELECT amount_lakhs, is_winning_bid FROM bids WHERE room_id = $1 AND player_id = $2 ORDER BY amount_lakhs ASC`,
+      [testRoomId, testPlayer.id]
+    );
+    expect(bidsRes.rows).toEqual([
+      { amount_lakhs: 300, is_winning_bid: false },
+      { amount_lakhs: priceLakhs, is_winning_bid: true },
+    ]);
 
     // Check squad_players row
     const squadRes = await client.query(

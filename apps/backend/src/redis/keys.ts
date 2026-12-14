@@ -69,7 +69,8 @@ export const REDIS_KEYS = {
   teardownLock: (roomId: string, userId: string) =>
     `auction:${roomId}:teardown_lock:${userId}` as const,
 
-  // ─── Rate Limiting (Phase 6) ────────────────────────────────────────────────
-  // Sorted set: member=timestamp, score=timestamp (sliding window)
-  bidRateLimit: (userId: string) => `ratelimit:bid:${userId}` as const,
+  // ─── Rate Limiting (Phase 1A) ───────────────────────────────────────────────
+  // Integer counter per (roomId, userId) with 5s sliding expiry window
+  bidRateLimit: (roomId: string, userId: string) =>
+    `ratelimit:bid:${roomId}:${userId}` as const,
 } as const;

@@ -204,6 +204,22 @@ export async function recordPlayerSold(params: {
       [params.priceLakhs, params.roomMemberId]
     );
 
+    // Mark the winning bid row in the bids ledger
+    await client.query(
+      `UPDATE bids
+       SET is_winning_bid = true
+       WHERE id = (
+         SELECT id FROM bids
+         WHERE room_id = $1
+           AND player_id = $2
+           AND room_member_id = $3
+           AND amount_lakhs = $4
+         ORDER BY placed_at DESC
+         LIMIT 1
+       )`,
+      [params.roomId, params.playerId, params.roomMemberId, params.priceLakhs]
+    );
+
     // Append to audit log
     await client.query(
       `INSERT INTO bid_events (id, room_id, player_id, user_id, event_type, payload, created_at)

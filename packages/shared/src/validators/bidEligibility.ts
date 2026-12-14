@@ -99,6 +99,16 @@ export function canBid(
   player: Player,
   amountLakhs: number
 ): BidValidationResult {
+  // ─── Rule 0: Integer / Finite / Positive Guard (blocks NaN, Infinity, floats) ─
+  if (
+    typeof amountLakhs !== 'number' ||
+    !Number.isFinite(amountLakhs) ||
+    !Number.isInteger(amountLakhs) ||
+    amountLakhs <= 0
+  ) {
+    return { valid: false, reason: 'INVALID_BID_AMOUNT' };
+  }
+
   // ─── Rule 1: Squad Full ─────────────────────────────────────────────────────
   if (state.squadCount >= SQUAD_MAX_SIZE) {
     return { valid: false, reason: 'SQUAD_FULL' };
@@ -190,6 +200,10 @@ export function getBidRejectionMessage(
       return 'This bid would leave you unable to complete a full squad with your remaining budget.';
     case 'BID_TOO_LOW':
       return 'Your bid must be higher than the current bid.';
+    case 'SELF_OUTBID':
+      return 'Your franchise already holds the highest bid on this player.';
+    case 'INVALID_BID_AMOUNT':
+      return 'Invalid bid amount or IPL increment step.';
     case 'AUCTION_NOT_ACTIVE':
       return 'The auction is not currently active. Wait for the next player.';
     case 'RATE_LIMITED':

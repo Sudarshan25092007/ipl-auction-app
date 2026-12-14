@@ -331,6 +331,32 @@ export const redis = {
     return entry ? 1 : 0;
   },
 
+  async incr(key: string): Promise<number> {
+    await ensureInitialized();
+    if (isRedisHealthy) {
+      try {
+        const nextVal = await rawRedis.incr(key);
+        const existing = memoryStore.get(key);
+        memoryStore.set(key, {
+          value: nextVal.toString(),
+          expiresAt: existing?.expiresAt,
+        });
+        return nextVal;
+      } catch (err) {
+        markDegraded(`incr('${key}') failed: ${(err as Error).message}`);
+      }
+    }
+
+    const current = getMemoryValue(key);
+    const nextVal = (parseInt(current ?? '0', 10) || 0) + 1;
+    const existing = memoryStore.get(key);
+    memoryStore.set(key, {
+      value: nextVal.toString(),
+      expiresAt: existing?.expiresAt,
+    });
+    return nextVal;
+  },
+
   async eval(
     script: string,
     numKeys: number,

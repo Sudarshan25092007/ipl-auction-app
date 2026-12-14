@@ -43,7 +43,13 @@
  */
 import type { Server } from 'socket.io';
 import type { AuthenticatedSocket } from '../middleware/socketAuth';
-import { SOCKET_EVENTS, BID_LOCK_TTL_MS } from '@ipl-auction/shared';
+import {
+  SOCKET_EVENTS,
+  BID_LOCK_TTL_MS,
+  RATE_LIMIT_BID_MAX,
+  RATE_LIMIT_WINDOW_MS,
+  getBidRejectionMessage,
+} from '@ipl-auction/shared';
 import type {
   BidPlacedPayload,
   FranchiseName,
@@ -56,7 +62,10 @@ import {
   loadFranchiseState,
   loadAllFranchiseStates,
 } from '../../services/franchiseStateService';
-import { validateBid } from '../../services/bidValidator';
+import {
+  validateBid,
+  validateBidProgression,
+} from '../../services/bidValidator';
 import { getTimerService } from '../../services/timerService';
 import { getAuctionEngine } from '../../services/auctionEngine';
 import { getRoomByCode, isRoomMember } from '../../db/queries/rooms';
@@ -89,6 +98,23 @@ export function registerAuctionHandlers(
       const room = await getRoomByCode(roomCode);
       if (!room) return;
       const roomId = room.id;
+
+      // ── Rate Limit Guard (max 10 bids per 5s window per user/room) ─────────
+      const rateKey = REDIS_KEYS.bidRateLimit(roomId, userId);
+      const hitCount = await redis.incr(rateKey);
+      if (hitCount === 1) {
+        await redis.expire(
+          rateKey,
+          Math.ceil(RATE_LIMIT_WINDOW_MS / 1_000)
+        );
+      }
+      if (hitCount > RATE_LIMIT_BID_MAX) {
+        socket.emit(SOCKET_EVENTS.BID_REJECTED, {
+          reason: 'RATE_LIMITED',
+          humanMessage: getBidRejectionMessage('RATE_LIMITED'),
+        });
+        return;
+      }
 
       // ── Security Check: Verify member is active in this room ──────────────
       const isMember = await isRoomMember(roomId, userId);
@@ -160,12 +186,14 @@ export function registerAuctionHandlers(
         return;
       }
 
-      // ── Step 7: Re-read auction state, active player & bid UNDER the lock ──
-      const [freshState, freshPlayerJson, freshBidStr] = await Promise.all([
-        redis.get(REDIS_KEYS.auctionState(roomId)),
-        redis.get(REDIS_KEYS.currentPlayer(roomId)),
-        redis.get(REDIS_KEYS.currentBid(roomId)),
-      ]);
+      // ── Step 7: Re-read auction state, active player, bid & bidder UNDER lock
+      const [freshState, freshPlayerJson, freshBidStr, freshBidder] =
+        await Promise.all([
+          redis.get(REDIS_KEYS.auctionState(roomId)),
+          redis.get(REDIS_KEYS.currentPlayer(roomId)),
+          redis.get(REDIS_KEYS.currentBid(roomId)),
+          redis.get(REDIS_KEYS.currentBidder(roomId)),
+        ]);
 
       if (freshState !== 'player_up' && freshState !== 'bidding') {
         socket.emit(SOCKET_EVENTS.BID_REJECTED, {
@@ -183,7 +211,11 @@ export function registerAuctionHandlers(
         return;
       }
 
-      const freshPlayer = JSON.parse(freshPlayerJson) as { id: string; name: string };
+      const freshPlayer = JSON.parse(freshPlayerJson) as {
+        id: string;
+        name: string;
+        basePriceLakhs: number;
+      };
       if (freshPlayer.id !== playerId) {
         socket.emit(SOCKET_EVENTS.BID_REJECTED, {
           reason: 'AUCTION_NOT_ACTIVE',
@@ -194,11 +226,17 @@ export function registerAuctionHandlers(
 
       const freshBidLakhs = parseInt(freshBidStr ?? '0', 10);
 
-      if (amountLakhs <= freshBidLakhs) {
-        // State changed while waiting for the lock — this bid is now too low
+      const lockProgression = validateBidProgression({
+        bidderFranchise: franchise,
+        amountLakhs,
+        basePriceLakhs: freshPlayer.basePriceLakhs,
+        currentBidLakhs: freshBidLakhs,
+        currentBidder: freshBidder,
+      });
+      if (!lockProgression.valid) {
         socket.emit(SOCKET_EVENTS.BID_REJECTED, {
-          reason: 'BID_TOO_LOW',
-          humanMessage: `Bid accepted by another player. Current bid is now ₹${freshBidLakhs}L.`,
+          reason: lockProgression.reason!,
+          humanMessage: lockProgression.humanMessage,
         });
         return; // Will release lock in finally block
       }

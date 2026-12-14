@@ -189,6 +189,27 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       await releaseLock(lockKey, token3!);
     });
 
+    it('should enforce lock mutual exclusion across two independent Redis connections (multi-instance)', async () => {
+      const peerRedis = rawRedis.duplicate();
+
+      try {
+        const tokenA = await acquireLock(lockKey, 5000);
+        expect(tokenA).not.toBeNull();
+
+        // Second backend connection attempts SET NX on the exact same lock key
+        const peerAttempt = await peerRedis.set(lockKey, 'peer-instance-token', 'EX', 5, 'NX');
+        expect(peerAttempt).toBeNull();
+
+        // Release from Instance A -> Instance B can now acquire
+        expect(await releaseLock(lockKey, tokenA!)).toBe(true);
+        const peerSuccess = await peerRedis.set(lockKey, 'peer-instance-token', 'EX', 5, 'NX');
+        expect(peerSuccess).toBe('OK');
+      } finally {
+        await peerRedis.del(lockKey).catch(() => {});
+        await peerRedis.quit().catch(() => {});
+      }
+    });
+
     it('should execute pipeline atomically via MULTI/EXEC against Redis', async () => {
       const k1 = 'test:pipe:k1';
       const k2 = 'test:pipe:k2';
@@ -364,6 +385,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       await redis.del(REDIS_KEYS.auctionState(testRoomId));
       await redis.del(REDIS_KEYS.bidLock(testRoomId));
       await redis.del(REDIS_KEYS.timerDeadline(testRoomId));
+      await redis.del(REDIS_KEYS.bidRateLimit(testRoomId, testUserId));
     });
 
     it('should validate and accept a higher bid via validateBid service', async () => {
@@ -464,17 +486,17 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
 
       registerAuctionHandlers(mockIo, mockSocket);
 
-      // Invoke BID_PLACED with 250L
+      // Invoke BID_PLACED with exact next IPL step (200 + 20 = 220L)
       expect(listeners[SOCKET_EVENTS.BID_PLACED]).toBeDefined();
       await listeners[SOCKET_EVENTS.BID_PLACED]({
         roomCode: testRoomCode,
         playerId: testPlayer.id,
-        amountLakhs: 250,
+        amountLakhs: 220,
       });
 
       // 1. Verify Redis hot state was updated
       const updatedBid = await redis.get(REDIS_KEYS.currentBid(testRoomId));
-      expect(updatedBid).toBe('250');
+      expect(updatedBid).toBe('220');
 
       const updatedBidder = await redis.get(REDIS_KEYS.currentBidder(testRoomId));
       expect(updatedBidder).toBe('Sunrisers Hyderabad');
@@ -487,7 +509,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       expect(bidUpdateEvent).toBeDefined();
       expect(bidUpdateEvent?.payload).toMatchObject({
         playerId: testPlayer.id,
-        newBidLakhs: 250,
+        newBidLakhs: 220,
         newBidder: 'Sunrisers Hyderabad',
       });
     });
@@ -526,8 +548,8 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       const placeBidB = buildBidder('Mumbai Indians');
 
       await Promise.all([
-        placeBidA({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 250 }),
-        placeBidB({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 250 }),
+        placeBidA({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 220 }),
+        placeBidB({ roomCode: testRoomCode, playerId: testPlayer.id, amountLakhs: 220 }),
       ]);
 
       const bidUpdates = emittedEvents.filter((e) => e.event === SOCKET_EVENTS.BID_UPDATE);
@@ -535,7 +557,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
 
       expect(bidUpdates).toHaveLength(1);
       expect(bidRejects).toHaveLength(1);
-      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('250');
+      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('220');
     }, 20000);
 
     it('should reject late bid arriving after handleTimerExpiry resolves player without restarting timer', async () => {
@@ -591,7 +613,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       await listeners[SOCKET_EVENTS.BID_PLACED]({
         roomCode: testRoomCode,
         playerId: testPlayer.id,
-        amountLakhs: 250,
+        amountLakhs: 220,
       });
 
       const rejected = emittedEvents.find((e) => e.event === SOCKET_EVENTS.BID_REJECTED);
@@ -654,7 +676,7 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
         listeners[SOCKET_EVENTS.BID_PLACED]({
           roomCode: testRoomCode,
           playerId: testPlayer.id,
-          amountLakhs: 250,
+          amountLakhs: 220,
         }),
       ]);
 
@@ -674,8 +696,137 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
         expect(finalState).toBe('bidding');
         expect(bidUpdates).toHaveLength(1);
         expect(soldEvents).toHaveLength(0);
-        expect(finalBid).toBe('250');
+        expect(finalBid).toBe('220');
       }
+    }, 20000);
+
+    it('should reject NaN, floats, negative bids, self-outbidding, and invalid increment steps', async () => {
+      const franchiseState = {
+        franchise: 'Sunrisers Hyderabad' as const,
+        walletRemainingLakhs: 12000,
+        squadCount: 0,
+        overseasCount: 0,
+        uncappedCount: 0,
+        wkCount: 0,
+        batterCount: 0,
+        bowlerCount: 0,
+        allRounderCount: 0,
+        tier25PlusCount: 0,
+        tier20to25Count: 0,
+        tier15to20Count: 0,
+      };
+
+      // 1. NaN, float, negative -> INVALID_BID_AMOUNT (no silent pass or DB crash)
+      const nanCheck = await validateBid(testRoomId, testPlayer.id, Number.NaN, franchiseState, testPlayer);
+      expect(nanCheck.valid).toBe(false);
+      expect(nanCheck.reason).toBe('INVALID_BID_AMOUNT');
+
+      const floatCheck = await validateBid(testRoomId, testPlayer.id, 220.9, franchiseState, testPlayer);
+      expect(floatCheck.valid).toBe(false);
+      expect(floatCheck.reason).toBe('INVALID_BID_AMOUNT');
+
+      const negCheck = await validateBid(testRoomId, testPlayer.id, -50, franchiseState, testPlayer);
+      expect(negCheck.valid).toBe(false);
+      expect(negCheck.reason).toBe('INVALID_BID_AMOUNT');
+
+      // 2. Wrong IPL step increment (+1L or arbitrary jump +50L instead of +20L at 200L)
+      const pennyStep = await validateBid(testRoomId, testPlayer.id, 201, franchiseState, testPlayer);
+      expect(pennyStep.valid).toBe(false);
+      expect(pennyStep.reason).toBe('INVALID_BID_AMOUNT');
+
+      const jumpStep = await validateBid(testRoomId, testPlayer.id, 250, franchiseState, testPlayer);
+      expect(jumpStep.valid).toBe(false);
+      expect(jumpStep.reason).toBe('INVALID_BID_AMOUNT');
+
+      // 3. Self-outbid rejected when franchise is already the current highest bidder
+      await redis.set(REDIS_KEYS.currentBidder(testRoomId), 'Sunrisers Hyderabad');
+      const selfBid = await validateBid(testRoomId, testPlayer.id, 220, franchiseState, testPlayer);
+      expect(selfBid.valid).toBe(false);
+      expect(selfBid.reason).toBe('SELF_OUTBID');
+
+      // 4. Opening bid must match basePriceLakhs when currentBid === 0
+      await redis.set(REDIS_KEYS.currentBid(testRoomId), '0');
+      await redis.del(REDIS_KEYS.currentBidder(testRoomId));
+      const badOpen = await validateBid(
+        testRoomId,
+        testPlayer.id,
+        testPlayer.basePriceLakhs + 20,
+        franchiseState,
+        testPlayer
+      );
+      expect(badOpen.valid).toBe(false);
+      expect(badOpen.reason).toBe('INVALID_BID_AMOUNT');
+
+      const exactOpen = await validateBid(
+        testRoomId,
+        testPlayer.id,
+        testPlayer.basePriceLakhs,
+        franchiseState,
+        testPlayer
+      );
+      expect(exactOpen.valid).toBe(true);
+    }, 20000);
+
+    it('should rate limit incoming bid_placed events after 10 hits per 5s window', async () => {
+      const emittedEvents: Array<{ channel: string; event: string; payload: any }> = [];
+      const mockIo = {
+        to: (channel: string) => ({
+          emit: (event: string, payload: any) => {
+            emittedEvents.push({ channel, event, payload });
+          },
+        }),
+      } as any;
+
+      const listeners: Record<string, Function> = {};
+      const mockSocket = {
+        data: {
+          user: { id: testUserId, username: 'bid_tester', email: 'bid_pipeline_test@example.com' },
+          roomCode: testRoomCode,
+          roomId: testRoomId,
+          franchise: 'Sunrisers Hyderabad',
+        },
+        emit: (event: string, payload: any) => {
+          emittedEvents.push({ channel: 'private', event, payload });
+        },
+        on: vi.fn((event: string, handler: Function) => {
+          listeners[event] = handler;
+        }),
+      } as unknown as AuthenticatedSocket;
+      registerAuctionHandlers(mockIo, mockSocket);
+
+      // Reset counter cleanly then send 10 concurrent penny-increment bids (<1s << 5s TTL)
+      await redis.del(REDIS_KEYS.bidRateLimit(testRoomId, testUserId));
+      await Promise.all(
+        Array.from({ length: 10 }, () =>
+          listeners[SOCKET_EVENTS.BID_PLACED]({
+            roomCode: testRoomCode,
+            playerId: testPlayer.id,
+            amountLakhs: 201,
+          })
+        )
+      );
+
+      // 11th bid event within the same 5s window MUST hit RATE_LIMITED (even with valid amount)
+      await listeners[SOCKET_EVENTS.BID_PLACED]({
+        roomCode: testRoomCode,
+        playerId: testPlayer.id,
+        amountLakhs: 220,
+      });
+
+      const rateLimitedEvent = emittedEvents.find(
+        (e) => e.event === SOCKET_EVENTS.BID_REJECTED && e.payload?.reason === 'RATE_LIMITED'
+      );
+      expect(rateLimitedEvent).toBeDefined();
+      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('200');
+
+      // Clearing window restores bidding ability
+      await redis.del(REDIS_KEYS.bidRateLimit(testRoomId, testUserId));
+      await listeners[SOCKET_EVENTS.BID_PLACED]({
+        roomCode: testRoomCode,
+        playerId: testPlayer.id,
+        amountLakhs: 220,
+      });
+      expect(await redis.get(REDIS_KEYS.currentBid(testRoomId))).toBe('220');
     }, 20000);
   });
 });

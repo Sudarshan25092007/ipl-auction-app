@@ -35,6 +35,8 @@ export type BidRejectionReason =
   | 'WK_LIMIT_REACHED' // 4 wicketkeepers already in squad
   | 'CANNOT_COMPLETE_VALID_SQUAD' // Budget too low to fill minimum squad requirements
   | 'BID_TOO_LOW' // Proposed amount <= current highest bid
+  | 'SELF_OUTBID' // Franchise already holds the current highest bid
+  | 'INVALID_BID_AMOUNT' // Non-integer, NaN/non-finite, <= 0, or wrong IPL increment step
   | 'AUCTION_NOT_ACTIVE' // Auction state machine is not in 'bidding' state
   | 'RATE_LIMITED'; // Exceeded 10 bids per 5-second window
 

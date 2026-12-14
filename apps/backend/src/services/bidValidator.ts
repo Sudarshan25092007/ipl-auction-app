@@ -26,8 +26,13 @@
  *   - Be submitted when the auction is in 'bidding' state
  *   These checks require Redis access — they belong on the server only.
  */
-import { canBid, getBidRejectionMessage } from '@ipl-auction/shared';
+import {
+  canBid,
+  getBidIncrement,
+  getBidRejectionMessage,
+} from '@ipl-auction/shared';
 import type {
+  FranchiseName,
   FranchiseState,
   Player,
   BidValidationResult,
@@ -40,15 +45,90 @@ export interface ServerBidValidationResult extends BidValidationResult {
 }
 
 /**
+ * Validates bid amount progression and bidder identity against a bid snapshot.
+ * Used both pre-lock (fast reject) and under bidLock (race-safe final check).
+ */
+export function validateBidProgression(params: {
+  bidderFranchise: FranchiseName;
+  amountLakhs: number;
+  basePriceLakhs: number;
+  currentBidLakhs: number;
+  currentBidder: string | null;
+}): ServerBidValidationResult {
+  const {
+    bidderFranchise,
+    amountLakhs,
+    basePriceLakhs,
+    currentBidLakhs,
+    currentBidder,
+  } = params;
+
+  if (
+    typeof amountLakhs !== 'number' ||
+    !Number.isFinite(amountLakhs) ||
+    !Number.isInteger(amountLakhs) ||
+    amountLakhs <= 0
+  ) {
+    return {
+      valid: false,
+      reason: 'INVALID_BID_AMOUNT',
+      humanMessage: getBidRejectionMessage('INVALID_BID_AMOUNT'),
+    };
+  }
+
+  if (currentBidder && currentBidder === bidderFranchise) {
+    return {
+      valid: false,
+      reason: 'SELF_OUTBID',
+      humanMessage: getBidRejectionMessage('SELF_OUTBID'),
+    };
+  }
+
+  if (currentBidLakhs <= 0) {
+    if (amountLakhs < basePriceLakhs) {
+      return {
+        valid: false,
+        reason: 'BID_TOO_LOW',
+        humanMessage: `Minimum bid is ₹${basePriceLakhs}L (the base price).`,
+      };
+    }
+    if (amountLakhs !== basePriceLakhs) {
+      return {
+        valid: false,
+        reason: 'INVALID_BID_AMOUNT',
+        humanMessage: `Opening bid must be ₹${basePriceLakhs}L (the base price).`,
+      };
+    }
+  } else {
+    if (amountLakhs <= currentBidLakhs) {
+      return {
+        valid: false,
+        reason: 'BID_TOO_LOW',
+        humanMessage: `Your bid (${amountLakhs}L) must exceed the current bid (${currentBidLakhs}L).`,
+      };
+    }
+
+    const expectedIncrement = getBidIncrement(currentBidLakhs);
+    const expectedBidLakhs = currentBidLakhs + expectedIncrement;
+    if (amountLakhs !== expectedBidLakhs) {
+      return {
+        valid: false,
+        reason: 'INVALID_BID_AMOUNT',
+        humanMessage: `Bid must follow IPL step increment: next valid bid is ₹${expectedBidLakhs}L (+₹${expectedIncrement}L).`,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    humanMessage: '',
+  };
+}
+
+/**
  * Full server-side bid validation.
  * Called by auctionHandler BEFORE acquiring the lock (pre-lock pre-filter).
  * If this fails, we reject immediately without touching the lock.
- *
- * @param roomId        Room being auctioned
- * @param playerId      Player the bid is for (must match current player)
- * @param amountLakhs   Proposed bid amount
- * @param franchiseState Current wallet/composition state for the bidding franchise
- * @param currentPlayer  The player currently on the block
  */
 export async function validateBid(
   roomId: string,
@@ -76,25 +156,22 @@ export async function validateBid(
     };
   }
 
-  // ── Check 3: Bid must be >= player's base price ─────────────────────────────
-  if (amountLakhs < currentPlayer.basePriceLakhs) {
-    return {
-      valid: false,
-      reason: 'BID_TOO_LOW',
-      humanMessage: `Minimum bid is ₹${currentPlayer.basePriceLakhs}L (the base price).`,
-    };
-  }
-
-  // ── Check 4: Bid must be > current highest bid ──────────────────────────────
-  const currentBidStr = await redis.get(REDIS_KEYS.currentBid(roomId));
+  // ── Check 3 & 4: Authoritative amount, integer, self-outbid, and step check ──
+  const [currentBidStr, currentBidder] = await Promise.all([
+    redis.get(REDIS_KEYS.currentBid(roomId)),
+    redis.get(REDIS_KEYS.currentBidder(roomId)),
+  ]);
   const currentBidLakhs = parseInt(currentBidStr ?? '0', 10);
 
-  if (amountLakhs <= currentBidLakhs) {
-    return {
-      valid: false,
-      reason: 'BID_TOO_LOW',
-      humanMessage: `Your bid (${amountLakhs}L) must exceed the current bid (${currentBidLakhs}L).`,
-    };
+  const progressionCheck = validateBidProgression({
+    bidderFranchise: franchiseState.franchise,
+    amountLakhs,
+    basePriceLakhs: currentPlayer.basePriceLakhs,
+    currentBidLakhs,
+    currentBidder,
+  });
+  if (!progressionCheck.valid) {
+    return progressionCheck;
   }
 
   // ── Check 5: Salary-cap rules via shared canBid() ───────────────────────────
