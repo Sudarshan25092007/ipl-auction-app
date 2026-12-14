@@ -132,7 +132,7 @@ stateDiagram-v2
 | **Auction Countdown & Pause** | **Redis** | Epoch `timer_deadline` while running; cleared & frozen in `timer_deadline:paused` on pause |
 | **Hot Bidding State & Wallets** | **Redis** | `current_bid`, `current_bidder`, `current_player`, and cached `FranchiseState` JSON |
 | **Reconnect Hydration (`STATE_SYNC`)** | **Redis + PostgreSQL** | Restores `currentPlayer`, `secondsLeft`, `myFranchiseState`, all `squadSummaries`, and `bidHistory` |
-| **Auth, Rooms & Franchises** | **PostgreSQL** | `users`, `rooms`, `room_members` (`UNIQUE NULLS NOT DISTINCT (room_id, franchise)`) |
+| **Auth, Rooms & Franchises** | **PostgreSQL** | `users`, `rooms`, `room_members` (`UNIQUE (room_id, franchise)`) |
 | **Squads, Ledger & Audit** | **PostgreSQL** | Transactional `squad_players` + `wallet_remaining_lakhs` + `bids.is_winning_bid` + `bid_events` |
 
 ---
@@ -189,7 +189,7 @@ Players are partitioned by category (20% Marquee min 10, balanced Batters / Pace
 
 ### Prerequisites
 * **Node.js** `>= 20.0.0` & **pnpm** `>= 9.0.0` (`11.5.2` workspace manager)
-* **PostgreSQL** `15+` (uses `UNIQUE NULLS NOT DISTINCT`) & **Redis** `7+` (local Docker or Upstash `rediss://`)
+* **PostgreSQL** `15+` & **Redis** `7+` (local Docker or Upstash `rediss://`)
 
 ### Quick Local Setup
 

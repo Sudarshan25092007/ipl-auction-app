@@ -24,8 +24,8 @@ CREATE TABLE IF NOT EXISTS room_members (
   -- One user per room
   CONSTRAINT room_members_unique_user_per_room UNIQUE (room_id, user_id),
   -- One franchise per room — prevents double-claiming
-  -- NULLS NOT DISTINCT: NULL != NULL for this constraint (multiple NULL allowed — not yet selected)
-  CONSTRAINT room_members_unique_franchise_per_room UNIQUE NULLS NOT DISTINCT (room_id, franchise)
+  -- Standard UNIQUE permits multiple NULL values (members who haven't claimed yet)
+  CONSTRAINT room_members_unique_franchise_per_room UNIQUE (room_id, franchise)
 );
 
 CREATE INDEX IF NOT EXISTS idx_room_members_room ON room_members(room_id);
