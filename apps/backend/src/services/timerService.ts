@@ -243,6 +243,13 @@ export class TimerService {
   isTimerActive(roomId: string): boolean {
     return this.timers.has(roomId);
   }
+
+  /** Clear all active timers owned by this instance. */
+  clearAllTimers(): void {
+    for (const roomId of this.timers.keys()) {
+      this.clearTimer(roomId);
+    }
+  }
 }
 
 /** Singleton timer service — ONE instance shared across all handlers */
@@ -258,10 +265,7 @@ export function getTimerService(io: Server): TimerService {
 /** Reset the singleton instance (used in tests for clean state isolation) */
 export function resetTimerServiceInstance(): void {
   if (timerServiceInstance) {
-    // Clear all active timers
-    for (const roomId of (timerServiceInstance as any).timers.keys()) {
-      timerServiceInstance.clearTimer(roomId);
-    }
+    timerServiceInstance.clearAllTimers();
   }
   timerServiceInstance = null;
 }

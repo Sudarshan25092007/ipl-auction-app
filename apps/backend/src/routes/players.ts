@@ -27,7 +27,7 @@ playersRouter.get('/', async (req, res) => {
       })),
       count: result.rows.length,
     });
-  } catch (err: any) {
+  } catch (err) {
     console.error('[Players] Error fetching players:', err);
     res.status(500).json({ error: 'Failed to fetch players.' });
   }

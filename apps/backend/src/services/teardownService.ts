@@ -20,7 +20,7 @@ import {
   getMembersForRoom,
 } from '../db/queries/rooms';
 import { HostDeadManService } from './hostDeadManService';
-import { SOCKET_EVENTS } from '@ipl-auction/shared';
+import { SOCKET_EVENTS, type LobbyParticipant } from '@ipl-auction/shared';
 
 export interface TeardownResult {
   success: boolean;
@@ -143,7 +143,7 @@ export class TeardownService {
         const participants = remainingMembers.map((m) => ({
           userId: m.user_id,
           username: m.username,
-          franchise: m.franchise as any,
+          franchise: m.franchise as LobbyParticipant['franchise'],
           isHost: m.user_id === (newHostUserId || room.host_user_id),
         }));
 

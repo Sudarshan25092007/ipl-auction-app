@@ -40,7 +40,6 @@ import {
   updateUsername,
   createUser,
   isEmailTaken,
-  type UserRow,
 } from '../db/queries/users';
 
 export const authRouter: ExpressRouter = Router();
@@ -76,7 +75,7 @@ if (googleClientId && googleClientSecret) {
 
           if (!user) {
             // Create user with Google display name or email prefix
-            let baseUsername = displayName || email.split('@')[0] || 'User';
+            const baseUsername = displayName || email.split('@')[0] || 'User';
             let username = baseUsername;
             const existingByName = await findUserByUsername(username);
             if (existingByName) {
@@ -85,7 +84,7 @@ if (googleClientId && googleClientSecret) {
             user = await createUser(email, username, null);
           } else if (user.username.startsWith('google_')) {
             // Upgrade legacy google_xxxx username to real display name or email prefix
-            let baseUsername = displayName || email.split('@')[0] || 'User';
+            const baseUsername = displayName || email.split('@')[0] || 'User';
             let newUsername = baseUsername;
             const existingByName = await findUserByUsername(newUsername);
             if (existingByName && existingByName.id !== user.id) {
@@ -100,8 +99,8 @@ if (googleClientId && googleClientSecret) {
           }
 
           return done(null, { ...user, sub: user.id } as Express.User);
-        } catch (err: any) {
-          return done(err);
+        } catch (err) {
+          return done(err instanceof Error ? err : new Error(String(err)));
         }
       }
     )

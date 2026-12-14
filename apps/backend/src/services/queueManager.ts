@@ -49,7 +49,7 @@ import {
   resolveQueueEntry,
 } from '../db/queries/auction';
 import type { Player } from '@ipl-auction/shared';
-import { calculatePoolSize, POOL_CONFIG } from '@ipl-auction/shared';
+import { calculatePoolSize } from '@ipl-auction/shared';
 
 // ─── Fisher-Yates Shuffle ─────────────────────────────────────────────────────
 

@@ -33,7 +33,6 @@ import type { Server } from 'socket.io';
 import type { AuthenticatedSocket } from '../middleware/socketAuth';
 import { redis } from '../../redis/client';
 import { REDIS_KEYS } from '../../redis/keys';
-import { getRoomByCode } from '../../db/queries/rooms';
 import { HostDeadManService } from '../../services/hostDeadManService';
 import { TeardownService } from '../../services/teardownService';
 

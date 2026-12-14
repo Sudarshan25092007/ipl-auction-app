@@ -221,7 +221,7 @@ export const redis = {
     return count;
   },
 
-  async hset(key: string, ...args: any[]): Promise<number> {
+  async hset(key: string, ...args: unknown[]): Promise<number> {
     await ensureInitialized();
     let hash = memoryHashes.get(key);
     if (!hash) {
@@ -233,15 +233,14 @@ export const redis = {
       const [field, val] = args;
       hash.set(String(field), String(val));
     } else if (typeof args[0] === 'object' && args[0] !== null) {
-      for (const [k, v] of Object.entries(args[0])) {
+      for (const [k, v] of Object.entries(args[0] as Record<string, unknown>)) {
         hash.set(k, String(v));
       }
     }
 
     if (isRedisHealthy) {
       try {
-        // @ts-ignore
-        return await rawRedis.hset(key, ...args);
+        return await (rawRedis.hset as (...a: unknown[]) => Promise<number>)(key, ...args);
       } catch (err) {
         markDegraded(`hset('${key}') failed: ${(err as Error).message}`);
       }
@@ -361,11 +360,10 @@ export const redis = {
     script: string,
     numKeys: number,
     ...args: (string | number)[]
-  ): Promise<any> {
+  ): Promise<unknown> {
     await ensureInitialized();
     if (isRedisHealthy) {
       try {
-        // @ts-ignore
         const result = await rawRedis.eval(script, numKeys, ...args);
         if (result === 1 && args[0] !== undefined) {
           deleteMemoryKey(String(args[0]));
@@ -408,14 +406,14 @@ export const redis = {
         ops.push({ kind: 'del', keys });
         return chain;
       },
-      async exec(): Promise<Array<[Error | null, any]> | null> {
+      async exec(): Promise<Array<[Error | null, unknown]> | null> {
         await ensureInitialized();
         if (isRedisHealthy && ops.length > 0) {
           try {
             const multi = rawRedis.multi();
             for (const op of ops) {
               if (op.kind === 'set') {
-                (multi.set as (...a: any[]) => any)(op.key, op.value, ...op.args);
+                (multi.set as (...a: unknown[]) => unknown)(op.key, op.value, ...op.args);
               } else if (op.kind === 'get') {
                 multi.get(op.key);
               } else {
@@ -443,7 +441,7 @@ export const redis = {
         }
 
         // Degraded mode sequential memory fallback
-        const results: Array<[Error | null, any]> = [];
+        const results: Array<[Error | null, unknown]> = [];
         for (const op of ops) {
           try {
             if (op.kind === 'set') {
@@ -467,7 +465,7 @@ export const redis = {
     return chain;
   },
 
-  on(event: string, listener: (...args: any[]) => void) {
-    rawRedis.on(event as any, listener);
+  on(event: string, listener: (...args: unknown[]) => void) {
+    rawRedis.on(event, listener);
   },
 };
