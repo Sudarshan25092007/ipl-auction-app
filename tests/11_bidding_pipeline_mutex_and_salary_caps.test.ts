@@ -152,6 +152,31 @@ describe('Phase 6: Bidding Pipeline, Redis Mutex & Salary Cap Rules', () => {
       const passResult = canBid(lowPurseState, basePlayer, 700);
       expect(passResult.valid).toBe(true);
     });
+
+    it('Rule 9: should enforce WK_MIN = 1 so final squad slot (25th) is reserved if no WK acquired yet', () => {
+      // 24 players signed, 0 WKs -> bidding on a non-WK (batter) for 25th slot would make a legal WK squad impossible
+      const nearFullNoWk: FranchiseState = {
+        ...baseState,
+        squadCount: 24,
+        wkCount: 0,
+        walletRemainingLakhs: 1000,
+      };
+      const nonWkRejected = canBid(nearFullNoWk, basePlayer, 200);
+      expect(nonWkRejected.valid).toBe(false);
+      expect(nonWkRejected.reason).toBe('CANNOT_COMPLETE_VALID_SQUAD');
+
+      // Bidding on a WK at 24 players is ALLOWED
+      const wkPlayer: Player = { ...basePlayer, role: 'wk' };
+      const wkAllowed = canBid(nearFullNoWk, wkPlayer, 200);
+      expect(wkAllowed.valid).toBe(true);
+
+      // At 23 players (still leaves slot 25 for a WK), bidding on a non-WK is ALLOWED
+      const roomForWkLater: FranchiseState = {
+        ...nearFullNoWk,
+        squadCount: 23,
+      };
+      expect(canBid(roomForWkLater, basePlayer, 200).valid).toBe(true);
+    });
   });
 
   // ─── Suite 2: Redis SETNX Distributed Mutex Lock ──────────────────────────

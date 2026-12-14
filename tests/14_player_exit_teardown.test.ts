@@ -166,4 +166,22 @@ describe('Player Exit & Teardown Protocol Integration Tests', () => {
     // Only Bidder A's token can release it
     expect(await releaseLock(lockKey, tokenA!)).toBe(true);
   }, 20000);
+
+  it('should return wasRemoved: false and keep DB room_members row intact when leaving an active auction', async () => {
+    const room = await createRoom(user1Id);
+    await addMemberToRoom(room.id, user2Id);
+    await claimFranchise(room.id, user2Id, 'Sunrisers Hyderabad');
+    await client.query(`UPDATE rooms SET status = 'active' WHERE id = $1`, [room.id]);
+
+    const result = await TeardownService.teardownManager(room.id, user2Id, mockIo, {
+      username: 'TeardownU2',
+      reason: 'explicit_leave',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.wasRemoved).toBe(false);
+
+    const members = await getMembersForRoom(room.id);
+    expect(members.some((m) => m.user_id === user2Id)).toBe(true);
+  }, 20000);
 });

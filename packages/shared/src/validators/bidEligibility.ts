@@ -34,6 +34,7 @@ import {
   SQUAD_MAX_SIZE,
   OVERSEAS_MAX,
   WK_MAX,
+  WK_MIN,
   TIER_25_PLUS_THRESHOLD_LAKHS,
   TIER_25_PLUS_MAX,
   TIER_20_25_UPPER_LAKHS,
@@ -144,13 +145,15 @@ export function canBid(
   }
 
   // ─── Rule 5: CANNOT_COMPLETE_VALID_SQUAD ────────────────────────────────────
-  // The most complex rule: after spending `amountLakhs` on this player,
-  // does the franchise have enough budget left to fill the remaining squad slots
-  // with at minimum base-price players?
-  //
-  // Simplified check: remaining wallet after this bid must cover at least
-  // (SQUAD_MAX_SIZE - squadCount - 1) more players at the minimum base price (20L).
-  // A franchise that spends all its money early can't complete a 25-player squad.
+  // Ensure remaining slots can still satisfy mandatory WK_MIN (>=1 wicketkeeper)
+  // AND remaining wallet covers minimum base price (20L) for all remaining slots.
+  if (state.wkCount < WK_MIN && player.role !== 'wk') {
+    const neededWks = WK_MIN - state.wkCount;
+    if (state.squadCount + 1 + neededWks > SQUAD_MAX_SIZE) {
+      return { valid: false, reason: 'CANNOT_COMPLETE_VALID_SQUAD' };
+    }
+  }
+
   const walletAfterBid = state.walletRemainingLakhs - amountLakhs;
   const remainingSlots = SQUAD_MAX_SIZE - state.squadCount - 1; // -1 for this player
   const minimumBasePriceLakhs = 20; // Minimum base price any player can have
@@ -197,7 +200,7 @@ export function getBidRejectionMessage(
     case 'WK_LIMIT_REACHED':
       return 'You already have 4 wicketkeepers in your squad.';
     case 'CANNOT_COMPLETE_VALID_SQUAD':
-      return 'This bid would leave you unable to complete a full squad with your remaining budget.';
+      return 'This bid would leave you unable to complete a valid squad (at least 1 wicketkeeper and ₹20L per remaining slot).';
     case 'BID_TOO_LOW':
       return 'Your bid must be higher than the current bid.';
     case 'SELF_OUTBID':

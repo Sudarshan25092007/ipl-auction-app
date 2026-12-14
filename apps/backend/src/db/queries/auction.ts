@@ -169,6 +169,38 @@ export async function insertBid(params: {
   );
 }
 
+/**
+ * Fetch recent bids for the active player in a room (newest first).
+ * Used to hydrate BidHistoryFeed on STATE_SYNC after client refresh/reconnect.
+ */
+export async function getRecentBidsForPlayer(
+  roomId: string,
+  playerId: string,
+  limit = 50
+): Promise<Array<{ bidder: FranchiseName; amountLakhs: number; timestamp: number }>> {
+  const result = await pool.query<{
+    franchise: string;
+    amount_lakhs: number;
+    placed_at: Date;
+  }>(
+    `SELECT rm.franchise, b.amount_lakhs, b.placed_at
+     FROM bids b
+     JOIN room_members rm ON rm.id = b.room_member_id
+     WHERE b.room_id = $1
+       AND b.player_id = $2
+       AND rm.franchise IS NOT NULL
+     ORDER BY b.placed_at DESC
+     LIMIT $3`,
+    [roomId, playerId, limit]
+  );
+
+  return result.rows.map((row) => ({
+    bidder: row.franchise as FranchiseName,
+    amountLakhs: row.amount_lakhs,
+    timestamp: row.placed_at.getTime(),
+  }));
+}
+
 // ─── Squad Players ────────────────────────────────────────────────────────────
 
 /**

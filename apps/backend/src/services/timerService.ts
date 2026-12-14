@@ -150,7 +150,7 @@ export class TimerService {
    * Robust against page refresh during paused auction or host recovery window.
    */
   async getRemainingSeconds(roomId: string): Promise<number> {
-    // 1. Check if host control paused the timer
+    // 1. Check if timer is paused (host control or HostDeadManService recovery freeze)
     const pausedStr = await redis.get(
       `${REDIS_KEYS.timerDeadline(roomId)}:paused`
     );
@@ -161,16 +161,7 @@ export class TimerService {
       }
     }
 
-    // 2. Check if HostDeadManService froze the timer (waiting_host state)
-    const frozenStr = await redis.get(`auction:${roomId}:frozen_time`);
-    if (frozenStr) {
-      const frozenSec = parseInt(frozenStr, 10);
-      if (!isNaN(frozenSec) && frozenSec > 0) {
-        return frozenSec;
-      }
-    }
-
-    // 3. Active countdown running against absolute deadline
+    // 2. Active countdown running against absolute deadline
     const deadline = await redis.get(REDIS_KEYS.timerDeadline(roomId));
     if (!deadline) return 0;
 

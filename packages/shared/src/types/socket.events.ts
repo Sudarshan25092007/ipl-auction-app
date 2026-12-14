@@ -230,7 +230,17 @@ export interface StateSyncPayload {
   secondsLeft: number;
   auctionPhase: 'marquee' | 'general';
   auctionState: 'idle' | 'player_up' | 'bidding' | 'paused' | 'waiting_host' | 'terminated' | 'sold' | 'complete';
-  myFranchiseState: FranchiseState;
+  myFranchiseState?: FranchiseState;
+  squadSummaries?: Array<{
+    franchise: FranchiseName;
+    totalPlayersAcquired: number;
+    walletRemainingLakhs: number;
+  }>;
+  bidHistory?: Array<{
+    bidder: FranchiseName;
+    amountLakhs: number;
+    timestamp: number;
+  }>;
   queuePosition: number;
   queueTotal: number;
 }

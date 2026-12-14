@@ -369,8 +369,18 @@ export const useAuctionStore = create<AuctionState>((set, get) => ({
   // ─── syncState ───────────────────────────────────────────────────────────────
   syncState: (payload) =>
     set((state) => {
-      // Rebuild the squad summary for the user's franchise if synced
+      // Rebuild squad summaries for ALL participating franchises (prevents opponent purses resetting on F5)
       const updatedSummaries = { ...state.squadSummaries };
+      if (payload.squadSummaries) {
+        payload.squadSummaries.forEach((s) => {
+          updatedSummaries[s.franchise] = {
+            franchise: s.franchise,
+            totalPlayersAcquired: s.totalPlayersAcquired,
+            walletRemainingLakhs: s.walletRemainingLakhs,
+          };
+        });
+      }
+
       let myFranchise = state.myFranchise;
       if (payload.myFranchiseState) {
         const name = payload.myFranchiseState.franchise;
@@ -391,6 +401,7 @@ export const useAuctionStore = create<AuctionState>((set, get) => ({
         auctionState: payload.auctionState,
         myFranchiseState: payload.myFranchiseState ?? null,
         myFranchise,
+        bidHistory: payload.bidHistory ?? [],
         queuePosition: payload.queuePosition,
         queueTotal: payload.queueTotal,
         squadSummaries: updatedSummaries,

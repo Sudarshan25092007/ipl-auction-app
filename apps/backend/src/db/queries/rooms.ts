@@ -308,8 +308,10 @@ export async function removeMemberFromRoom(
     }
     const member = memberRes.rows[0];
 
-    // 3. If in lobby state, delete membership so franchise/slot is freed
-    if (room.status === 'lobby') {
+    // 3. Only delete DB membership during 'lobby'. Active/completed rooms retain
+    //    room_members rows to preserve foreign-key integrity on squad_players & bids.
+    const wasRemoved = room.status === 'lobby';
+    if (wasRemoved) {
       await client.query(
         `DELETE FROM room_members WHERE room_id = $1 AND user_id = $2`,
         [roomId, userId]
@@ -342,7 +344,7 @@ export async function removeMemberFromRoom(
     await client.query('COMMIT');
 
     return {
-      wasRemoved: true,
+      wasRemoved,
       franchise: member.franchise,
       wasHost,
       newHostUserId,

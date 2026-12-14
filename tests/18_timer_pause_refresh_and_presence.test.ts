@@ -120,9 +120,41 @@ describe('Timer Pause Refresh Stability & Presence Alerts Tests', () => {
     await redis.del(readyKey);
   });
 
-  it('should restore Redis presence to online on auction:state_sync_request after disconnect', async () => {
+  it('should restore Redis presence to online on auction:state_sync_request after disconnect and hydrate bidHistory + squadSummaries', async () => {
     const presenceKey = REDIS_KEYS.presence(testRoomCode);
     await redis.hset(presenceKey, userId, '0');
+
+    // Claim franchise & initialize franchise state + sample active player + bid in DB
+    await client.query(
+      `UPDATE room_members SET franchise = 'Mumbai Indians', wallet_remaining_lakhs = 11500 WHERE room_id = $1 AND user_id = $2`,
+      [testRoomId, userId]
+    );
+    const memberRes = await client.query<{ id: string }>(
+      `SELECT id FROM room_members WHERE room_id = $1 AND user_id = $2`,
+      [testRoomId, userId]
+    );
+    const pRes = await client.query(`SELECT * FROM players LIMIT 1`);
+    const pRow = pRes.rows[0];
+    const samplePlayer = {
+      id: pRow.id,
+      name: pRow.name,
+      category: pRow.category,
+      role: pRow.role,
+      nationality: pRow.nationality,
+      isMarquee: pRow.is_marquee,
+      isCapped: pRow.is_capped,
+      basePriceLakhs: pRow.base_price_lakhs,
+    };
+    await redis.set(REDIS_KEYS.currentPlayer(testRoomId), JSON.stringify(samplePlayer));
+    await redis.set(REDIS_KEYS.currentBid(testRoomId), '500');
+    await redis.set(REDIS_KEYS.currentBidder(testRoomId), 'Mumbai Indians');
+    await redis.set(REDIS_KEYS.auctionState(testRoomId), 'bidding');
+
+    await client.query(
+      `INSERT INTO bids (id, room_id, player_id, room_member_id, amount_lakhs, is_winning_bid, placed_at)
+       VALUES (gen_random_uuid(), $1, $2, $3, 500, false, NOW())`,
+      [testRoomId, samplePlayer.id, memberRes.rows[0].id]
+    );
 
     const listeners: Record<string, Function> = {};
     const emitted: Array<{ event: string; payload: any }> = [];
@@ -151,8 +183,31 @@ describe('Timer Pause Refresh Stability & Presence Alerts Tests', () => {
 
     const restoredPresence = await redis.hget(presenceKey, userId);
     expect(restoredPresence).toBe('1');
-    expect(emitted.some((e) => e.event === 'auction:state_sync')).toBe(true);
 
-    await redis.del(presenceKey);
+    const syncEvent = emitted.find((e) => e.event === 'auction:state_sync');
+    expect(syncEvent).toBeDefined();
+    expect(syncEvent?.payload?.bidHistory).toHaveLength(1);
+    expect(syncEvent?.payload?.bidHistory[0]).toMatchObject({
+      bidder: 'Mumbai Indians',
+      amountLakhs: 500,
+    });
+    expect(syncEvent?.payload?.squadSummaries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          franchise: 'Mumbai Indians',
+          walletRemainingLakhs: 11500,
+        }),
+      ])
+    );
+
+    await client.query(`DELETE FROM bids WHERE room_id = $1`, [testRoomId]);
+    await redis.del(
+      presenceKey,
+      REDIS_KEYS.currentPlayer(testRoomId),
+      REDIS_KEYS.currentBid(testRoomId),
+      REDIS_KEYS.currentBidder(testRoomId),
+      REDIS_KEYS.auctionState(testRoomId),
+      REDIS_KEYS.franchiseState(testRoomId, 'Mumbai Indians')
+    );
   }, 20000);
 });

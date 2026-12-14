@@ -77,6 +77,25 @@ describe('Frontend Zustand Auction Store & State Sync Unit Tests', () => {
       myFranchiseState: dummyFranchiseState,
       queuePosition: 3,
       queueTotal: 250,
+      squadSummaries: [
+        {
+          franchise: 'Royal Challengers Bengaluru',
+          totalPlayersAcquired: 1,
+          walletRemainingLakhs: 11800,
+        },
+        {
+          franchise: 'Mumbai Indians',
+          totalPlayersAcquired: 4,
+          walletRemainingLakhs: 7500,
+        },
+      ],
+      bidHistory: [
+        {
+          bidder: 'Mumbai Indians',
+          amountLakhs: 1450,
+          timestamp: 1700000005000,
+        },
+      ],
     };
 
     useAuctionStore.getState().syncState(syncPayload);
@@ -90,7 +109,7 @@ describe('Frontend Zustand Auction Store & State Sync Unit Tests', () => {
     expect(state.queuePosition).toBe(3);
     expect(state.queueTotal).toBe(250);
 
-    // CRITICAL: Verify myFranchise identity and franchise state are restored to prevent Spectator View
+    // CRITICAL: Verify myFranchise identity, opponent squadSummaries & bidHistory are restored on F5 refresh
     expect(state.myFranchise).toBe('Royal Challengers Bengaluru');
     expect(state.myFranchiseState).toMatchObject({
       franchise: 'Royal Challengers Bengaluru',
@@ -98,6 +117,12 @@ describe('Frontend Zustand Auction Store & State Sync Unit Tests', () => {
       squadCount: 1,
     });
     expect(state.squadSummaries['Royal Challengers Bengaluru'].walletRemainingLakhs).toBe(11800);
+    expect(state.squadSummaries['Mumbai Indians']).toMatchObject({
+      totalPlayersAcquired: 4,
+      walletRemainingLakhs: 7500,
+    });
+    expect(state.bidHistory).toHaveLength(1);
+    expect(state.bidHistory[0].bidder).toBe('Mumbai Indians');
   });
 
   it('should handle bid_rejected, waiting_host, resumed, and terminated transitions', () => {

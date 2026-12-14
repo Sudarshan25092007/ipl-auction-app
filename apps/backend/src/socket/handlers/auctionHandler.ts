@@ -70,7 +70,10 @@ import { getTimerService } from '../../services/timerService';
 import { getAuctionEngine } from '../../services/auctionEngine';
 import { getRoomByCode, isRoomMember } from '../../db/queries/rooms';
 import { HostDeadManService } from '../../services/hostDeadManService';
-import { insertBid } from '../../db/queries/auction';
+import {
+  insertBid,
+  getRecentBidsForPlayer,
+} from '../../db/queries/auction';
 
 export function registerAuctionHandlers(
   io: Server,
@@ -381,10 +384,36 @@ export function registerAuctionHandlers(
           ? (JSON.parse(playerJson) as Player)
           : null;
 
-        // Load my franchise state
+        // Load franchise states (mine + all opponents) and active player bid history
+        const [allFranchiseStates, bidHistory] = await Promise.all([
+          loadAllFranchiseStates(roomId),
+          currentPlayer
+            ? getRecentBidsForPlayer(roomId, currentPlayer.id)
+            : Promise.resolve([]),
+        ]);
+
         const myFranchiseState = franchise
-          ? await loadFranchiseState(roomId, franchise)
+          ? allFranchiseStates[franchise] ?? (await loadFranchiseState(roomId, franchise))
           : null;
+
+        const squadSummaries = Object.values(allFranchiseStates).map((fs) => ({
+          franchise: fs.franchise,
+          totalPlayersAcquired: fs.squadCount,
+          walletRemainingLakhs: fs.walletRemainingLakhs,
+        }));
+
+        const effectiveAuctionState =
+          room.status === 'terminated'
+            ? ('terminated' as const)
+            : (auctionState as
+                | 'idle'
+                | 'player_up'
+                | 'bidding'
+                | 'paused'
+                | 'waiting_host'
+                | 'terminated'
+                | 'sold'
+                | 'complete') ?? 'idle';
 
         // Get queue info
         const cachedQueue = await redis.get(REDIS_KEYS.auctionQueue(roomId));
@@ -402,10 +431,10 @@ export function registerAuctionHandlers(
           currentBidder: (currentBidder as FranchiseName | null) ?? null,
           secondsLeft,
           auctionPhase: queue[currentPosition - 1]?.phase ?? 'general',
-          auctionState:
-            (auctionState as
-              'idle' | 'player_up' | 'bidding' | 'sold' | 'complete') ?? 'idle',
+          auctionState: effectiveAuctionState,
           myFranchiseState: myFranchiseState ?? undefined,
+          squadSummaries,
+          bidHistory,
           queuePosition: currentPosition,
           queueTotal: queue.length,
         });
